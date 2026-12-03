@@ -336,6 +336,8 @@ static int tdclient_rtc_helper(lua_State *L)
 }
 static constexpr char rtc_call_name[] = "call";
 static constexpr char rtc_accept_name[] = "accept";
+static constexpr char rtc_create_conference_name[] = "create_conference";
+static constexpr char rtc_join_conference_name[] = "join_conference";
 static constexpr char rtc_join_name[] = "join_video_chat";
 static luaL_Reg methods[] = {
     {"receive", tdclient_receive},
@@ -346,6 +348,8 @@ static luaL_Reg methods[] = {
     {"call", tdclient_rtc_helper<rtc_call_name>},
     {"accept", tdclient_rtc_helper<rtc_accept_name>},
     {"join_video_chat", tdclient_rtc_helper<rtc_join_name>},
+    {"create_conference", tdclient_rtc_helper<rtc_create_conference_name>},
+    {"join_conference", tdclient_rtc_helper<rtc_join_conference_name>},
     {"send", tdclient_send},
     {"execute", tdclient_execute},
     {"_execute", tdclient_rawexecute},
@@ -450,7 +454,7 @@ TDLUA_MODULE_API int luaopen_tdlua(lua_State *L)
     lua_pushboolean(L, 0);
 #endif
     lua_setfield(L, -2, "available");
-    for (const char *feature : {"private", "group_rtc", "presentation"}) {
+    for (const char *feature : {"private", "group_rtc", "presentation", "e2e"}) {
 #ifdef TDLUA_MEDIA_ENABLED
         lua_pushboolean(L, 1);
 #else
@@ -458,7 +462,7 @@ TDLUA_MODULE_API int luaopen_tdlua(lua_State *L)
 #endif
         lua_setfield(L, -2, feature);
     }
-    for (const char *feature : {"e2e", "broadcast"}) {
+    for (const char *feature : {"broadcast"}) {
         lua_pushboolean(L, 0);
         lua_setfield(L, -2, feature);
     }

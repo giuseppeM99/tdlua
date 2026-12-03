@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+#include <future>
 #include "tdlua/media/rtc_controller.h"
 #include <condition_variable>
 #include <mutex>
@@ -31,6 +32,7 @@ struct Observed {
     bool emit_payload = true;
     std::atomic<bool> defer_subscription{false};
     std::function<void()> pending_subscription;
+    CryptoTransform transform;
 };
 
 class FakeRtc final : public RtcEngine {
@@ -101,6 +103,14 @@ struct Fixture {
         engines.group = [create](const RtcTracks &tracks, RtcCallbacks callbacks, bool) {
             return create(tracks, std::move(callbacks));
         };
+        engines.conference = [create, records = state->records](const RtcTracks &tracks, RtcCallbacks callbacks,
+                                                                bool, CryptoTransform transform) {
+            {
+                std::lock_guard lock(records->mutex);
+                records->transform = std::move(transform);
+            }
+            return create(tracks, std::move(callbacks));
+        };
         engines.presentation = [records = state->records](const std::shared_ptr<Track> &, RtcCallbacks callbacks) {
             return std::make_unique<FakeRtc>(records, std::move(callbacks), 78);
         };
@@ -108,12 +118,14 @@ struct Fixture {
             [state](const auto &route, const auto &scope, const auto &request, auto limit, auto done) {
                 std::lock_guard lock(state->mutex);
                 const auto id = ++state->sequence;
-                auto waiter = route->admit(id, scope, in::Lane::Control, request.charge(), limit, std::move(done));
+                auto waiter = route->admit(id, scope, request.crypto() ? in::Lane::Crypto : in::Lane::Control, request.charge(), limit, std::move(done));
                 if (waiter) state->sent.push_back({id, request});
                 return waiter;
             }, [] {}, std::move(engines));
         in::Route::Options options;
         if (signal_count > 1) options.update_capacity = 192;
+        options.invalidate_media = [owner = controller](const auto &update) { owner->observeCrypto(update); };
+        options.lanes[static_cast<std::size_t>(in::Lane::Crypto)] = {12, 2 * 1024 * 1024};
         options.observe = [owner = controller](const auto &update) { owner->observe(update); };
         options.on_close = [owner = controller](auto) { owner->shutdown(); };
         route = std::make_shared<in::Route>(std::make_shared<in::Budget>(), std::move(options), [] {});
@@ -456,6 +468,100 @@ void groupPresentation()
     eventually([&] { return group->drained() && replacement->status().engine_stopped; }, "late start rolled back before leave");
 }
 
+void groupConference()
+{
+    Fixture f;
+    auto session = f.open(Entry::CreateConference, 0);
+    f.reply(f.take(Op::GetMe), {in::ReplyKind::Integer, 11});
+    const auto create = f.take(Op::CreateConference);
+    expect(create.request.payload == "local-offer", "conference uses native engine offer");
+    RtcUpdate members;
+    members.members = {11, 22, 33};
+    f.update(in::UpdateKind::GroupMembership, 9, members);
+    f.reply(create, {in::ReplyKind::GroupInfo, 9, "remote-answer"});
+    auto state = std::make_shared<RtcUpdate>();
+    state->group = {9, true, false, false, false, true, false, {}};
+    f.reply(f.take(Op::GetGroup), {in::ReplyKind::Group, 0, {}, state});
+    f.reply(f.take(Op::LoadParticipants), {in::ReplyKind::Ok});
+    eventually([&] { return session->status().was_ready; }, "conference readiness needs authenticated membership");
+    auto bridge = session->crypto();
+    expect(bridge && bridge->stats().members == 3, "arbitrary authenticated members");
+    CryptoTransform transform;
+    {
+        std::lock_guard lock(f.shared->records->mutex);
+        transform = std::move(f.shared->records->transform);
+    }
+    expect(bool(transform), "mandatory hook installed");
+    const std::vector<std::uint8_t> frame{7, 9, 3};
+    expect(transform(frame, 99, false, 0).empty() && f.empty(), "unknown identity fails closed");
+    expect(transform(frame, 22, false, 2).empty() && f.empty(), "decrypt prefix rejected");
+
+    std::promise<void> blocked, release;
+    auto released = release.get_future().share();
+    expect(f.route->post(f.route->resource(), [&] { blocked.set_value(); released.wait(); }), "block actor fixture");
+    blocked.get_future().wait();
+    auto job = std::async(std::launch::async, [&] { return transform(frame, 22, false, 0); });
+    const auto decrypt = f.take(Op::Decrypt);
+    expect(decrypt.request.user == 22, "TDLib verifies the authenticated source");
+    f.reply(decrypt, {in::ReplyKind::Bytes, 0, "X"});
+    const auto output = job.get();
+    release.set_value();
+    expect(output == std::vector<std::uint8_t>{'X'}, "direct completion bypasses actor and Lua");
+
+    job = std::async(std::launch::async, [&] { return transform(frame, 0, true, 1); });
+    const auto late = f.take(Op::Encrypt);
+    expect(job.get().empty() && bridge->stats().timeouts == 1, "deadline drops frame");
+    expect(bridge->stats().transport.in_flight.requests == 1, "waiter expiry retains transport credit");
+    f.reply(late, {in::ReplyKind::Bytes, 0, "X"});
+    expect(bridge->stats().transport.late == 1 && bridge->drained(), "late completion retires credit");
+
+    job = std::async(std::launch::async, [&] { return transform(frame, 33, false, 0); });
+    const auto bad_data = f.take(Op::Decrypt);
+    f.reply(bad_data, {in::ReplyKind::Error, 400, "rejected frame"});
+    expect(job.get().empty(), "TDLib rejection fails closed");
+    job = std::async(std::launch::async, [&] { return transform(frame, 33, false, 0); });
+    f.reply(f.take(Op::Decrypt), {in::ReplyKind::Bytes});
+    expect(job.get().empty(), "empty TDLib result fails closed");
+
+    std::vector<Fixture::Sent> delayed;
+    for (unsigned i = 0; i < 12; ++i) {
+        job = std::async(std::launch::async, [&] { return transform(frame, 0, true, 0); });
+        delayed.push_back(f.take(Op::Encrypt));
+        expect(job.get().empty(), "no result on deadline");
+    }
+    expect(transform(frame, 0, true, 0).empty() && f.empty() &&
+           bridge->stats().transport.in_flight.requests == 12, "timed out calls consume all crypto credits");
+    for (const auto &request : delayed) f.reply(request, {in::ReplyKind::Bytes, 0, "X"});
+    expect(bridge->drained(), "all transport credits released");
+    delayed.clear();
+
+    const std::vector<std::uint8_t> large(max_crypto_frame, 7);
+    for (unsigned i = 0; i < 3; ++i) {
+        job = std::async(std::launch::async, [&] { return transform(large, 0, true, 0); });
+        delayed.push_back(f.take(Op::Encrypt));
+        expect(job.get().empty(), "large request times out");
+    }
+    expect(transform(large, 0, true, 0).empty() && f.empty() &&
+           bridge->stats().transport.in_flight.requests == 3, "byte reservation includes the reply allowance");
+    for (const auto &request : delayed) f.reply(request, {in::ReplyKind::Bytes, 0, "X"});
+
+    job = std::async(std::launch::async, [&] { return transform(frame, 33, false, 0); });
+    const auto obsolete = f.take(Op::Decrypt);
+    members.members = {11, 22, 44};
+    f.update(in::UpdateKind::GroupMembership, 9, members);
+    f.reply(obsolete, {in::ReplyKind::Bytes, 0, "X"});
+    expect(job.get().empty() && !bridge->allows(33) && bridge->allows(44), "new epoch fences old completion");
+
+    job = std::async(std::launch::async, [&] { return transform(frame, 44, false, 0); });
+    const auto pending = f.take(Op::Decrypt);
+    expect(f.controller->close(session), "close conference");
+    f.reply(f.take(Op::Leave), {in::ReplyKind::Ok});
+    expect(job.get().empty() && !session->drained(), "leave revokes waiter but cannot release credit");
+    f.reply(pending, {in::ReplyKind::Bytes, 0, "X"});
+    eventually([&] { return session->drained(); }, "conference leave drains crypto");
+    expect(transform(frame, 44, false, 0).empty() && f.empty(), "old hook stays invalid after leave");
+}
+
 } // namespace
 
 bool rtcControlledSmoke()
@@ -467,6 +573,7 @@ bool rtcControlledSmoke()
     timedGroupPreparation();
     groupRtc();
     groupPresentation();
+    groupConference();
     return true;
 }
 } // namespace tdlua::media

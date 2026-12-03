@@ -15,7 +15,8 @@ Participation::Participation(RtcOptions config, RtcTracks tracks, std::shared_pt
       scope_(std::move(scope)), route_(std::move(route))
 {
     status_.muted = options.muted;
-    status_.kind = options.entry == Entry::Join ? RtcKind::Group : RtcKind::Private;
+    status_.kind = conferenceEntry(options.entry) ? RtcKind::Conference :
+        options.entry == Entry::Join ? RtcKind::Group : RtcKind::Private;
     if (options.entry != Entry::Call) status_.id = int(options.target);
 }
 
@@ -24,6 +25,12 @@ std::vector<RtcRemoteTrack> Participation::remoteTracks() const
 {
     std::lock_guard lock(mutex_);
     return remote_tracks_;
+}
+
+std::shared_ptr<ConferenceCrypto> Participation::crypto() const
+{
+    std::lock_guard lock(mutex_);
+    return crypto_;
 }
 
 bool Participation::drained() const
@@ -35,7 +42,8 @@ bool Participation::drained() const
         std::lock_guard lock(mutex_);
         screen_stopped = !presentation_ || presentation_->status().engine_stopped;
     }
-    return screen_stopped && (state.phase == Phase::Closed || state.phase == Phase::Failed) &&
+    const auto context = crypto();
+    return (!context || context->drained()) && screen_stopped && (state.phase == Phase::Closed || state.phase == Phase::Failed) &&
            state.engine_stopped && (!route || !route->hasPending(scope_)) && media->drained();
 }
 
@@ -115,8 +123,16 @@ void RtcController::begin(const Call &call)
         closeOnRoute(call, "RTC participation already managed or capacity reached");
         return;
     }
+    if (state.kind == RtcKind::Conference && std::any_of(calls_.begin(), calls_.end(), [](const auto &entry) {
+            return entry->status().kind == RtcKind::Conference && !entry->drained();
+        })) {
+        closeOnRoute(call, "RTC conference participation already managed");
+        return;
+    }
     calls_.push_back(call);
-    if (call->options.entry == Entry::Join) {
+    if (state.kind == RtcKind::Conference) {
+        identifyConferenceMember(call);
+    } else if (call->options.entry == Entry::Join) {
         inspectGroup(call);
     } else if (call->options.entry == Entry::Attach) {
         const auto it = known_.find(state.id);
@@ -220,36 +236,124 @@ void RtcController::inspectGroup(const Call &call)
             closeOnRoute(target, "unsupported video chat or participation already exists");
             return;
         }
-        try {
-            change(target, [](auto &s) { s.phase = Phase::Starting; s.engine_stopped = false; });
-            target->engine_ = engines_.group(target->tracks_, callbacks(target), target->options.muted);
-            target->engine_->joinPayload([self = weak_from_this(), weak = std::weak_ptr(target)]
-                                         (std::uint32_t audio, std::string payload) {
-                if (auto owner = self.lock()) if (auto session = weak.lock()) {
-                    if (!session->accepts_engine_events_) return;
-                    if (!owner->post(session, [owner, session, audio, payload = std::move(payload)]() mutable {
-                        owner->join(session, audio, std::move(payload));
-                    })) if (auto route = owner->route_.lock()) route->close(in::LocalState::Overflow);
-                }
-            });
-        } catch (...) { closeOnRoute(target, "group factory failed"); }
+        prepareGroupEngine(target);
     });
-    if (!waiter) {
-        closeOnRoute(call, "getGroupCall rejected locally");
-        return;
-    }
+    if (!waiter) closeOnRoute(call, "getGroupCall rejected locally");
+    else watchGroupPreparation(call, waiter);
+}
+
+void RtcController::watchGroupPreparation(const Call &call, std::shared_ptr<in::Waiter> waiter)
+{
     if (auto route = route_.lock()) {
         if (route->postAt(call->scope_, Clock::now() + engines_.control_timeout,
                           [this, weak = std::weak_ptr(call), waiter] {
             if (auto target = weak.lock()) {
                 if (target->closing_ || target->opening_ || target->status().signaling_confirmed) return;
-                closeOnRoute(target, waiter->outcome() == in::Outcome::Pending
-                    ? "getGroupCall deadline expired" : "RTC join payload deadline expired");
+                closeOnRoute(target, waiter && waiter->outcome() == in::Outcome::Pending
+                    ? "TDLib RTC preparation deadline expired" : "RTC join payload deadline expired");
             }
         })) return;
     }
     closeOnRoute(call, "RTC preparation deadline queue unavailable");
 }
+
+void RtcController::identifyConferenceMember(const Call &call)
+{
+    const auto waiter = send(call, RtcRequest{Op::GetMe}, 0, [this](const Call &target, auto outcome, const auto &reply) {
+        if (target->closing_) return;
+        auto route = route_.lock();
+        if (!route || outcome != in::Outcome::Completed || reply.kind != in::ReplyKind::Integer || reply.number <= 0) {
+            closeOnRoute(target, "TDLib conference identity unavailable");
+            return;
+        }
+        {
+            std::lock_guard lock(target->mutex_);
+            target->crypto_ = std::make_shared<ConferenceCrypto>(route, sender_, reply.number);
+        }
+        prepareGroupEngine(target);
+    });
+    if (!waiter) closeOnRoute(call, "TDLib conference identity request rejected locally");
+    else watchGroupPreparation(call, waiter);
+}
+
+void RtcController::prepareGroupEngine(const Call &call)
+{
+    try {
+        change(call, [](auto &s) { s.phase = Phase::Starting; s.engine_stopped = false; });
+        if (const auto context = call->crypto()) {
+            call->engine_ = engines_.conference(call->tracks_, callbacks(call), call->options.muted,
+                [context](const auto &bytes, auto user, auto encrypt, auto prefix) {
+                    return context->transform(bytes, user, encrypt, prefix);
+                });
+        } else call->engine_ = engines_.group(call->tracks_, callbacks(call), call->options.muted);
+        call->engine_->joinPayload([self = weak_from_this(), weak = std::weak_ptr(call)]
+                                   (std::uint32_t audio, std::string payload) {
+            if (auto owner = self.lock()) if (auto session = weak.lock()) {
+                if (!session->accepts_engine_events_) return;
+                if (!owner->post(session, [owner, session, audio, payload = std::move(payload)]() mutable {
+                    owner->join(session, audio, std::move(payload));
+                })) if (auto route = owner->route_.lock()) route->close(in::LocalState::Overflow);
+            }
+        });
+    } catch (...) { closeOnRoute(call, "group factory failed"); }
+}
+
+void RtcController::bindConference(const Call &call, int id, std::string payload)
+{
+    change(call, [id](auto &s) { s.id = id; s.signaling_confirmed = true; });
+    call->owns_remote_ = true;
+    if (call->closing_) { sendClose(call); return; }
+    if (payload.empty()) { closeOnRoute(call, "TDLib conference response has no RTC payload"); return; }
+    const auto context = call->crypto();
+    {
+        std::lock_guard lock(conference_mutex_);
+        context->bind(id);
+        if (auto snapshot = memberships_.find(id); snapshot != memberships_.end()) {
+            context->update(snapshot->second);
+            call->observed_members_ = snapshot->second;
+        }
+        live_crypto_ = context;
+        crypto_call_id_ = id;
+    }
+    RtcRequest request{Op::GetGroup};
+    request.call_id = id;
+    call->opening_request_ = send(call, request, 0,
+        [this, payload = std::move(payload)](const Call &target, auto outcome, const auto &reply) {
+            target->opening_request_.reset();
+            if (target->closing_) return;
+            if (outcome != in::Outcome::Completed || reply.kind != in::ReplyKind::Group || !reply.rtc) {
+                closeOnRoute(target, "TDLib conference state unavailable");
+                return;
+            }
+            const auto &group = reply.rtc->group;
+            if (group.id != target->status().id || !group.active || !group.joined || group.need_rejoin ||
+                group.video_chat || group.rtmp || group.live_story) {
+                closeOnRoute(target, "TDLib conference membership or mode unconfirmed");
+                return;
+            }
+            target->joined_seen_ = true;
+            target->crypto()->enable();
+            activateGroup(target, payload);
+        });
+    if (call->opening_request_) watchOpen(call);
+    else closeOnRoute(call, "TDLib conference state request rejected locally");
+}
+
+void RtcController::activateGroup(const Call &call, const std::string &payload)
+{
+    try {
+        if (!call->engine_->applyJoin(payload) || !call->media->start()) {
+            closeOnRoute(call, "RTC join response could not be applied");
+            return;
+        }
+        change(call, [](auto &s) { s.phase = Phase::Active; });
+        RtcRequest list{Op::LoadParticipants};
+        list.call_id = call->status().id;
+        send(call, list, 1024, [](const Call &, auto, const auto &) {});
+        rebuildGroup(call);
+    } catch (...) { closeOnRoute(call, "RTC join activation failed"); }
+}
+
 
 void RtcController::join(const Call &call, std::uint32_t audio, std::string payload)
 {
@@ -258,7 +362,12 @@ void RtcController::join(const Call &call, std::uint32_t audio, std::string payl
         closeOnRoute(call, "invalid engine join payload");
         return;
     }
-    RtcRequest request{Op::Join};
+    const auto kind = call->status().kind;
+    const bool conference = kind == RtcKind::Conference;
+    RtcRequest request{!conference ? Op::Join :
+        call->options.entry == Entry::CreateConference ? Op::CreateConference : Op::JoinConference};
+    request.chat_id = call->options.chat_id;
+    request.message_id = call->options.message_id;
     request.call_id = call->status().id;
     request.sender = call->options.sender;
     request.invite_hash = call->options.invite_hash;
@@ -268,29 +377,26 @@ void RtcController::join(const Call &call, std::uint32_t audio, std::string payl
     request.muted = call->options.muted;
     request.video = call->options.video;
     call->opening_ = true;
-    call->opening_request_ = send(call, request, max_join_payload, [this](const Call &target, auto outcome, const auto &reply) {
+    call->opening_request_ = send(call, request, max_join_payload, [this, conference](const Call &target, auto outcome, const auto &reply) {
         target->opening_ = false;
         target->opening_request_.reset();
-        if (outcome != in::Outcome::Completed || reply.kind != in::ReplyKind::Text) {
-            if (outcome == in::Outcome::Ambiguous || reply.kind == in::ReplyKind::Oversize)
+        if (conference && outcome == in::Outcome::Completed &&
+            reply.kind == in::ReplyKind::GroupInfo &&
+            reply.number > 0 && reply.number <= INT32_MAX) {
+            bindConference(target, int(reply.number), reply.text);
+            return;
+        }
+        if (outcome != in::Outcome::Completed || conference || reply.kind != in::ReplyKind::Text) {
+            if (outcome == in::Outcome::Ambiguous || (outcome == in::Outcome::Completed && reply.kind != in::ReplyKind::Error))
                 change(target, [](auto &s) { s.remote = RemoteEnd::Uncertain; });
-            closeOnRoute(target, reply.kind == in::ReplyKind::Error ? reply.text : "joinVideoChat failed");
+            closeOnRoute(target, conference ? "TDLib conference join failed" :
+                         reply.kind == in::ReplyKind::Error ? reply.text : "joinVideoChat failed");
             return;
         }
         target->owns_remote_ = true;
         change(target, [](auto &s) { s.signaling_confirmed = true; });
         if (target->closing_) { sendClose(target); return; }
-        try {
-            if (!target->engine_->applyJoin(reply.text) || !target->media->start()) {
-                closeOnRoute(target, "RTC join response could not be applied");
-                return;
-            }
-            change(target, [](auto &s) { s.phase = Phase::Active; });
-            RtcRequest list{Op::LoadParticipants};
-            list.call_id = target->status().id;
-            send(target, list, 1024, [](const Call &, auto, const auto &) {});
-            rebuildGroup(target);
-        } catch (...) { closeOnRoute(target, "RTC join activation failed"); }
+        activateGroup(target, reply.text);
     });
     if (!call->opening_request_) {
         call->opening_ = false;
@@ -428,11 +534,45 @@ void RtcController::handleEngineState(const Call &call, Connection connection)
     if (call->closing_) return;
     if (connection == Connection::Connected && call->first_connected_ == Clock::time_point{})
         call->first_connected_ = Clock::now();
-    change(call, [connection](auto &s) {
+    const auto context = call->crypto();
+    const bool ready = connection == Connection::Connected && (!context || context->available());
+    change(call, [connection, ready](auto &s) {
         s.transport = connection;
-        if (connection == Connection::Connected && s.phase == Phase::Active) s.was_ready = true;
+        if (ready && s.phase == Phase::Active) s.was_ready = true;
     });
     if (connection == Connection::Failed) closeOnRoute(call, "RTC engine reported failure");
+}
+
+void RtcController::observeCrypto(const in::Update &update)
+{
+    if (!update.rtc || (update.kind != in::UpdateKind::GroupMembership &&
+                        update.kind != in::UpdateKind::GroupCall)) return;
+    const auto id = int(update.local_id);
+    std::lock_guard lock(conference_mutex_);
+    auto context = id == crypto_call_id_ ? live_crypto_.lock() : nullptr;
+    if (update.kind == in::UpdateKind::GroupMembership) {
+        if (!memberships_.contains(id) && memberships_.size() == 8) memberships_.erase(memberships_.begin());
+        memberships_[id] = update.rtc->members;
+        if (context) context->update(update.rtc->members);
+        return;
+    }
+    const auto &group = update.rtc->group;
+    if (!group.active || !group.joined || group.need_rejoin || group.video_chat || group.rtmp || group.live_story) {
+        memberships_.erase(id);
+        if (context) context->invalidate();
+    }
+}
+
+void RtcController::removeNonMembers(const Call &call, const ConferenceCrypto::Members &members)
+{
+    std::erase_if(call->participants_, [&](const auto &item) {
+        const auto &owner = item.second.owner;
+        const auto &previous = call->observed_members_;
+        return owner.kind != Sender::Kind::User ||
+            (std::find(previous.begin(), previous.end(), owner.id) != previous.end() &&
+             std::find(members.begin(), members.end(), owner.id) == members.end());
+    });
+    call->observed_members_ = members;
 }
 
 void RtcController::observe(const in::Update &update)
@@ -468,9 +608,26 @@ void RtcController::observe(const in::Update &update)
     }
 
     auto call = find(RtcKind::Group, id);
+    if (!call) call = find(RtcKind::Conference, id);
     if (!call) return;
+    if (const auto context = call->crypto(); context && update.received != Clock::time_point{} &&
+        update.dispatched >= update.received) {
+        context->recordDispatch(std::chrono::duration_cast<std::chrono::microseconds>(
+            update.dispatched - update.received).count());
+    }
+    if (update.kind == in::UpdateKind::GroupMembership) {
+        if (const auto context = call->crypto(); context && !call->closing_) {
+            removeNonMembers(call, data.members);
+            if (call->owns_remote_ && call->engine_) rebuildGroup(call);
+            if (call->status().transport == Connection::Connected) handleEngineState(call, Connection::Connected);
+        }
+        return;
+    }
     if (update.kind == in::UpdateKind::GroupCall) {
         if (!data.group.active) closeOnRoute(call, {}, true);
+        else if (call->status().kind == RtcKind::Conference &&
+                 (data.group.video_chat || data.group.rtmp || data.group.live_story))
+            closeOnRoute(call, "TDLib conference mode changed");
         else if (call->owns_remote_ && data.group.need_rejoin)
             closeOnRoute(call, "TDLib requires explicit rejoin");
         else if (call->owns_remote_ && call->joined_seen_ && !data.group.joined)
@@ -509,7 +666,9 @@ void RtcController::rebuildGroup(const Call &call)
     std::map<std::uint32_t, unsigned> used_sources;
     std::map<std::string, unsigned> used_endpoints;
     std::vector<Participant> present;
+    const auto crypto = call->crypto();
     for (const auto &[id, p] : call->participants_) {
+        if (crypto && (p.owner.kind != Sender::Kind::User || !crypto->allows(p.owner.id))) continue;
         present.push_back(p);
         for (const bool screen : {false, true}) {
             const auto v = videoMapping(p, screen);
@@ -525,6 +684,7 @@ void RtcController::rebuildGroup(const Call &call)
     auto old = call->remoteTracks();
     try {
         for (const auto &p : present) for (const bool screen : {false, true}) {
+            if (screen && crypto) continue;
             const auto v = videoMapping(p, screen);
             if (!v.audio || used_sources[v.audio] != 1 || v.paused || v.endpoint.empty() ||
                 used_endpoints[v.endpoint] != 1 || v.groups.empty()) continue;
@@ -865,6 +1025,7 @@ void RtcController::finishPresentation(const Call &call, const Screen &screen,
 void RtcController::stopEngine(const Call &call)
 {
     call->accepts_engine_events_ = false;
+    if (auto context = call->crypto()) context->invalidate();
     call->outgoing_signals_.clear();
     call->outgoing_signal_bytes_ = 0;
     call->media->stop();
@@ -1003,6 +1164,13 @@ void RtcController::shutdown()
         });
     }
     known_.clear();
+}
+
+const char *rtcKindName(RtcKind kind)
+{
+    if (kind == RtcKind::Conference) return "e2e_conference";
+    if (kind == RtcKind::Group) return "group_rtc";
+    return "private";
 }
 
 const char *phaseName(Phase phase)

@@ -155,6 +155,23 @@ inline api::object_ptr<api::Function> request(const RtcRequest &command)
             std::bit_cast<std::int32_t>(command.audio), command.payload, command.muted, command.video);
         return make_object<api::joinVideoChat>(command.call_id, std::move(as), std::move(params), command.invite_hash);
     }
+    case Op::GetMe: return make_object<api::getMe>();
+    case Op::CreateConference:
+    case Op::JoinConference: {
+        auto params = make_object<api::groupCallJoinParameters>(
+            std::bit_cast<std::int32_t>(command.audio), command.payload, command.muted, command.video);
+        if (command.op == Op::CreateConference) return make_object<api::createGroupCall>(std::move(params));
+        api::object_ptr<api::InputGroupCall> input;
+        if (command.chat_id) input = make_object<api::inputGroupCallMessage>(command.chat_id, command.message_id);
+        else input = make_object<api::inputGroupCallLink>(command.invite_hash);
+        return make_object<api::joinGroupCall>(std::move(input), std::move(params));
+    }
+    case Op::Encrypt:
+        return make_object<api::encryptGroupCallData>(command.call_id, make_object<api::groupCallDataChannelMain>(),
+                                                       command.payload, command.prefix);
+    case Op::Decrypt:
+        return make_object<api::decryptGroupCallData>(command.call_id, make_object<api::messageSenderUser>(command.user),
+                                                       make_object<api::groupCallDataChannelMain>(), command.payload);
     case Op::StartPresentation: return make_object<api::startGroupCallScreenSharing>(
         command.call_id, std::bit_cast<std::int32_t>(command.audio), command.payload);
     case Op::StopPresentation: return make_object<api::endGroupCallScreenSharing>(command.call_id);

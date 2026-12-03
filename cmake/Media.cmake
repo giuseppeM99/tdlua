@@ -72,7 +72,7 @@ function(tdlua_add_media target)
 
     target_sources(${target} PRIVATE
         src/media/runtime.cpp src/media/file_io.cpp src/media/binding.cpp src/media/tgcalls.cpp
-        src/media/rtc_engine.cpp src/media/rtc_controller.cpp)
+        src/media/rtc_engine.cpp src/media/rtc_controller.cpp src/media/rtc_crypto.cpp)
     if(TDLUA_BUILD_TESTS)
         target_sources(${target} PRIVATE tests/rtc_controller_test.cpp)
     endif()

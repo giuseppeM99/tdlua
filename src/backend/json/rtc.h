@@ -45,6 +45,18 @@ inline bool flag(const Json &object, const char *name)
     return value && *value;
 }
 
+inline std::vector<std::int64_t> members(const Json &raw)
+{
+    if (!raw.is_array() || raw.size() > max_members) return {};
+    std::vector<std::int64_t> result;
+    for (const auto &item : raw) {
+        const auto id = number(Json{{"id", item}}, "id");
+        if (id <= 0) return {};
+        result.push_back(id);
+    }
+    return result;
+}
+
 inline std::string decode(const Json &object, const char *name, std::size_t limit)
 {
     auto input = text(object, name, 4 * ((limit + 2) / 3));
@@ -209,6 +221,27 @@ inline Json request(const RtcRequest &command)
                 {"audio_source_id", std::bit_cast<std::int32_t>(command.audio)}, {"payload", command.payload},
                 {"is_muted", command.muted}, {"is_my_video_enabled", command.video}}},
             {"invite_hash", command.invite_hash}};
+    }
+    case Op::GetMe: return {{"@type", "getMe"}};
+    case Op::CreateConference:
+    case Op::JoinConference: {
+        Json params{{"@type", "groupCallJoinParameters"}, {"audio_source_id", std::bit_cast<std::int32_t>(command.audio)},
+            {"payload", command.payload}, {"is_muted", command.muted}, {"is_my_video_enabled", command.video}};
+        if (command.op == Op::CreateConference)
+            return {{"@type", "createGroupCall"}, {"join_parameters", std::move(params)}};
+        const Json input = command.chat_id
+            ? Json{{"@type", "inputGroupCallMessage"}, {"chat_id", command.chat_id}, {"message_id", command.message_id}}
+            : Json{{"@type", "inputGroupCallLink"}, {"link", command.invite_hash}};
+        return {{"@type", "joinGroupCall"}, {"input_group_call", input}, {"join_parameters", std::move(params)}};
+    }
+    case Op::Encrypt:
+    case Op::Decrypt: {
+        const bool encrypt = command.op == Op::Encrypt;
+        Json result{{"@type", encrypt ? "encryptGroupCallData" : "decryptGroupCallData"}, {"group_call_id", id},
+            {"data_channel", {{"@type", "groupCallDataChannelMain"}}}, {"data", encode(command.payload)}};
+        if (encrypt) result["unencrypted_prefix_size"] = command.prefix;
+        else result["participant_id"] = {{"@type", "messageSenderUser"}, {"user_id", command.user}};
+        return result;
     }
     case Op::StartPresentation: return {{"@type", "startGroupCallScreenSharing"}, {"group_call_id", id},
         {"audio_source_id", std::bit_cast<std::int32_t>(command.audio)}, {"payload", command.payload}};

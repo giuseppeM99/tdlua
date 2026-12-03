@@ -138,6 +138,17 @@ class NativeSource final : public tdlua::receiver::Source<NativeResponse>,
             return true;
         }
 #ifdef TDLUA_MEDIA_ENABLED
+        case api::updateGroupCallParticipants::ID: {
+            update.kind = in::UpdateKind::GroupMembership;
+            const auto &record = static_cast<const api::updateGroupCallParticipants &>(object);
+            if (!route.wants(update.kind) || record.group_call_id_ <= 0) return false;
+            update.local_id = record.group_call_id_;
+            auto projected = std::make_shared<tdlua::media::RtcUpdate>();
+            if (record.participant_user_ids_.size() <= tdlua::media::max_members)
+                projected->members = record.participant_user_ids_;
+            update.rtc = std::move(projected);
+            return true;
+        }
         case api::updateNewCallSignalingData::ID: {
             update.kind = in::UpdateKind::CallSignal;
             const auto &record = static_cast<const api::updateNewCallSignalingData &>(object);
@@ -193,6 +204,21 @@ class NativeSource final : public tdlua::receiver::Source<NativeResponse>,
             reply.kind = in::ReplyKind::Empty;
             break;
 #ifdef TDLUA_MEDIA_ENABLED
+        case api::data::ID:
+            reply.kind = in::ReplyKind::Bytes;
+            copyText(static_cast<const api::data &>(object).data_, limit, reply);
+            break;
+        case api::user::ID:
+            reply.kind = in::ReplyKind::Integer;
+            reply.number = static_cast<const api::user &>(object).id_;
+            break;
+        case api::groupCallInfo::ID: {
+            const auto &result = static_cast<const api::groupCallInfo &>(object);
+            reply.kind = in::ReplyKind::GroupInfo;
+            reply.number = result.group_call_id_;
+            reply.text = tdlua::media::native_rtc::bounded(result.join_payload_, limit);
+            break;
+        }
         case api::ok::ID:
             reply.kind = in::ReplyKind::Ok;
             break;
@@ -451,7 +477,7 @@ std::shared_ptr<in::Waiter> NativeRuntime::sendRtc(
     int client, const std::shared_ptr<in::Route> &route, const in::Route::Resource &resource,
     const tdlua::media::RtcRequest &request, std::size_t limit, in::Route::Continuation continuation)
 {
-    return engine_.sendInternal(*lifecycle_, client, route, resource, in::Lane::Control,
+    return engine_.sendInternal(*lifecycle_, client, route, resource, request.crypto() ? in::Lane::Crypto : in::Lane::Control,
         {request.charge(), limit}, std::move(continuation), [&](std::uint64_t id) {
             auto function = tdlua::media::native_rtc::request(request);
             return [this, client, id, function = std::move(function)]() mutable {

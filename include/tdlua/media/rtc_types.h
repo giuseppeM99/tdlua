@@ -83,11 +83,12 @@ struct RtcUpdate {
     GroupSnapshot group;
     Participant participant;
     std::string signal;
+    std::vector<std::int64_t> members;
 };
 
 // Engine parameters are marshalled only at the two TDLib transport edges.
 struct RtcRequest {
-    enum class Op { Create, Accept, Signal, Discard, GetGroup, Join, Leave, LoadParticipants, StartPresentation, StopPresentation };
+    enum class Op { Create, Accept, Signal, Discard, GetGroup, Join, Leave, LoadParticipants, StartPresentation, StopPresentation, GetMe, CreateConference, JoinConference, Encrypt, Decrypt };
     Op op;
     int call_id = 0;
     std::int64_t user = 0;
@@ -97,6 +98,9 @@ struct RtcRequest {
     std::uint32_t audio = 0;
     int duration = 0;
     std::string payload, invite_hash;
+    int prefix = 0;
+    std::int64_t chat_id = 0, message_id = 0;
+    bool crypto() const noexcept { return op == Op::Encrypt || op == Op::Decrypt; }
     std::size_t charge() const noexcept {
         std::size_t bytes = sizeof(*this) + payload.size() + invite_hash.size();
         for (const auto &version : protocol.versions) bytes += version.size() + sizeof(version);
@@ -104,6 +108,9 @@ struct RtcRequest {
     }
 };
 
+inline constexpr std::size_t max_members = 256;
+inline constexpr std::size_t max_invite_link = 2048;
+inline constexpr std::size_t max_crypto_frame = 256 * 1024;
 inline constexpr std::size_t max_signal = 32 * 1024;
 inline constexpr std::size_t max_join_payload = 48 * 1024;
 } // namespace tdlua::media

@@ -124,6 +124,17 @@ class JsonSource final : public tdlua::receiver::Source<json>,
             return update.local_id > 0 && update.local_id <= INT32_MAX;
         }
 #ifdef TDLUA_MEDIA_ENABLED
+        if (type == "updateGroupCallParticipants") {
+            namespace rtc = tdlua::media::json_rtc;
+            update.kind = in::UpdateKind::GroupMembership;
+            if (!route.wants(update.kind)) return false;
+            update.local_id = rtc::number(item.value, "group_call_id");
+            if (update.local_id <= 0 || update.local_id > INT32_MAX) return false;
+            auto projected = std::make_shared<tdlua::media::RtcUpdate>();
+            projected->members = rtc::members(rtc::field(item.value, "participant_user_ids"));
+            update.rtc = std::move(projected);
+            return true;
+        }
         if (type == "updateNewCallSignalingData" || type == "updateGroupCallParticipant") {
             namespace rtc = tdlua::media::json_rtc;
             const bool signal = type == "updateNewCallSignalingData";
@@ -172,7 +183,17 @@ class JsonSource final : public tdlua::receiver::Source<json>,
             if (length == text.size()) reply.kind = in::ReplyKind::Integer;
         }
 #ifdef TDLUA_MEDIA_ENABLED
-        else if (type == "ok") reply.kind = in::ReplyKind::Ok;
+        else if (type == "data") {
+            reply.kind = in::ReplyKind::Bytes;
+            reply.text = tdlua::media::json_rtc::decode(item.value, "data", limit);
+        } else if (type == "user") {
+            reply.kind = in::ReplyKind::Integer;
+            reply.number = tdlua::media::json_rtc::number(item.value, "id");
+        } else if (type == "groupCallInfo") {
+            reply.kind = in::ReplyKind::GroupInfo;
+            reply.number = tdlua::media::json_rtc::number(item.value, "group_call_id");
+            reply.text = tdlua::media::json_rtc::text(item.value, "join_payload", limit);
+        } else if (type == "ok") reply.kind = in::ReplyKind::Ok;
         else if (type == "callId") {
             reply.kind = in::ReplyKind::CallId;
             reply.number = tdlua::media::json_rtc::number(item.value, "id");
@@ -473,7 +494,7 @@ std::shared_ptr<in::Waiter> JsonRuntime::sendRtc(
     int client, const std::shared_ptr<in::Route> &route, const in::Route::Resource &resource,
     const tdlua::media::RtcRequest &request, std::size_t limit, in::Route::Continuation continuation)
 {
-    return engine_.sendInternal(*lifecycle_, client, route, resource, in::Lane::Control,
+    return engine_.sendInternal(*lifecycle_, client, route, resource, request.crypto() ? in::Lane::Crypto : in::Lane::Control,
         {request.charge(), limit}, std::move(continuation), [&](std::uint64_t id) {
             auto value = tdlua::media::json_rtc::request(request);
             value["@extra"] = {{"__tdlua_internal_id", std::to_string(id)}};

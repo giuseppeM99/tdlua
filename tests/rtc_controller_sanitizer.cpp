@@ -10,6 +10,7 @@ namespace tdlua::media {
 Protocol privateProtocol() { std::abort(); }
 std::unique_ptr<RtcEngine> startPrivate(const CallSnapshot &, const RtcTracks &, RtcCallbacks) { std::abort(); }
 std::unique_ptr<RtcEngine> prepareGroup(const RtcTracks &, RtcCallbacks, bool) { std::abort(); }
+std::unique_ptr<RtcEngine> prepareConference(const RtcTracks &, RtcCallbacks, bool, CryptoTransform) { std::abort(); }
 std::unique_ptr<RtcEngine> preparePresentation(const std::shared_ptr<Track> &, RtcCallbacks) { std::abort(); }
 bool rtcControlledSmoke();
 }

@@ -721,6 +721,8 @@ void pushRtcState(lua_State *L, const BoundSession &session)
     boolean(L, "engine_stopped", status.engine_stopped);
     boolean(L, "muted", status.muted);
     boolean(L, "topology_overflow", session.topology_overflow);
+    if (const auto crypto = session.rtc->crypto())
+        boolean(L, "crypto_ready", crypto->available());
     if (session.presentation) {
         pushPresentationState(L, session.presentation->status());
         lua_setfield(L, -2, "presentation");
@@ -1027,9 +1029,11 @@ internal::Route::Options rtcRouteOptions(const std::shared_ptr<LuaMedia> &contex
     auto stop = nativeStop(context);
     internal::Route::Options options;
     using K = internal::UpdateKind;
-    for (auto kind : {K::Call, K::CallSignal, K::GroupCall, K::GroupParticipant})
+    for (auto kind : {K::Call, K::CallSignal, K::GroupCall, K::GroupParticipant, K::GroupMembership})
         options.interests |= internal::Route::interest(kind);
     options.update_capacity = 192;
+    options.lanes[static_cast<std::size_t>(internal::Lane::Crypto)] = {12, 2 * 1024 * 1024};
+    options.invalidate_media = [controller](const auto &update) { controller->observeCrypto(update); };
     options.observe = [controller](const auto &update) { controller->observe(update); };
     options.on_close = [controller, stop](auto) { controller->shutdown(); stop(); };
     options.on_settled = [wake = context->wake] { wake->publish(); };
@@ -1412,7 +1416,7 @@ int sessionId(lua_State *L)
 int sessionKind(lua_State *L)
 {
     const auto &s = handle<BoundSession>(L, 1, SessionName);
-    lua_pushstring(L, !s->rtc ? "local" : s->rtc->status().kind == RtcKind::Group ? "group_rtc" : "private");
+    lua_pushstring(L, !s->rtc ? "local" : rtcKindName(s->rtc->status().kind));
     return 1;
 }
 
@@ -1536,8 +1540,10 @@ int sessionCapabilities(lua_State *L)
 {
     const auto &s = handle<BoundSession>(L, 1, SessionName);
     lua_createtable(L, 0, 3);
-    boolean(L, "mixed_audio", s->rtc && s->rtc->status().kind == RtcKind::Group);
-    boolean(L, "video_subscription", s->rtc && s->rtc->status().kind == RtcKind::Group);
+    const auto kind = s->rtc ? s->rtc->status().kind : RtcKind::Private;
+    boolean(L, "mixed_audio", kind != RtcKind::Private);
+    boolean(L, "video_subscription", kind != RtcKind::Private);
+    boolean(L, "e2e", kind == RtcKind::Conference);
     boolean(L, "video_tx", s->rtc && s->rtc->options.video);
     boolean(L, "presentation", s->rtc && s->rtc->status().kind == RtcKind::Group);
     return 1;
@@ -1548,7 +1554,7 @@ const char *trackRole(const LocalTrack &t, const BoundSession &session)
     if (t.track->format.kind == Kind::Video)
         return t.screen_tx || (t.remote && t.remote->screen) ? "presentation" : "camera";
     if (t.track->direction == Direction::Source) return "microphone";
-    return session.rtc && session.rtc->status().kind == RtcKind::Group ? "mixed" : "peer";
+    return session.rtc && session.rtc->status().kind != RtcKind::Private ? "mixed" : "peer";
 }
 
 int trackId(lua_State *L)
@@ -1602,6 +1608,45 @@ int sessionStats(lua_State *L)
     integer(L, "native_bytes", s->session->budget()->used());
     integer(L, "tracks", s->tracks.size());
     integer(L, "pending_callbacks", s->running);
+    if (s->rtc) if (const auto bridge = s->rtc->crypto()) {
+        const auto stats = bridge->stats();
+        lua_newtable(L);
+        boolean(L, "available", stats.available);
+        integer(L, "members", stats.members);
+        integer(L, "membership_updates", stats.membership_updates);
+        integer(L, "encrypt_ok", stats.encrypted);
+        integer(L, "decrypt_ok", stats.decrypted);
+        integer(L, "rejected", stats.rejected);
+        integer(L, "timeouts", stats.timeouts);
+        integer(L, "errors", stats.errors);
+        integer(L, "invalidated", stats.invalidated);
+        integer(L, "max_us", stats.max_us);
+        integer(L, "pending", stats.transport.in_flight.requests);
+        integer(L, "pending_bytes", stats.transport.in_flight.bytes);
+        integer(L, "peak_requests", stats.transport.peak.requests);
+        integer(L, "peak_bytes", stats.transport.peak.bytes);
+        integer(L, "late", stats.transport.late);
+        const auto total = stats.encrypted + stats.decrypted;
+        integer(L, "mean_completion_us", total ? stats.completion_us / total : 0);
+        integer(L, "mean_resume_us", total ? stats.resume_us / total : 0);
+        integer(L, "dispatch_count", stats.dispatch_count);
+        integer(L, "mean_dispatch_us", stats.dispatch_count ? stats.dispatch_us / stats.dispatch_count : 0);
+        integer(L, "max_dispatch_us", stats.max_dispatch_us);
+        const auto percentile = [&](std::uint64_t percent) {
+            if (!total) return std::uint64_t(0);
+            std::uint64_t sum = 0;
+            for (std::size_t i = 0; i < stats.latency.size(); ++i) {
+                sum += stats.latency[i];
+                if (sum >= (total * percent + 99) / 100)
+                    return std::min(std::uint64_t((i + 1) * 100), stats.max_us);
+            }
+            return stats.max_us;
+        };
+        integer(L, "p50_us", percentile(50));
+        integer(L, "p95_us", percentile(95));
+        integer(L, "p99_us", percentile(99));
+        lua_setfield(L, -2, "crypto");
+    }
     return 1;
 }
 
@@ -1699,7 +1744,7 @@ int contextSession(lua_State *L)
     for (const auto &session : owner->sessions) if (session->rtc) {
         const auto status = session->rtc->status();
         if (status.id == id && std::string_view(kind) ==
-                (status.kind == RtcKind::Group ? "group_rtc" : "private")) {
+                rtcKindName(status.kind)) {
             push(L, session, SessionName);
             return 1;
         }
@@ -1712,7 +1757,7 @@ int openRtc(lua_State *L, Entry operation)
 {
     auto owner = handle<LuaMedia>(L, 1, ContextName);
     require(owner->rtc && !owner->closed, "media: client RTC coordinator closed");
-    int id_index = 2, opts = 3;
+    int id_index = 2, opts = operation == Entry::CreateConference ? 2 : 3;
     if (operation == Entry::Attach) {
         const char *kind = lua_tostring(L, 2);
         require(kind && std::string_view(kind) == "private", "media: only pending private calls are attachable");
@@ -1721,21 +1766,48 @@ int openRtc(lua_State *L, Entry operation)
     }
     lua_Integer id = 0;
     const auto max_id = operation == Entry::Call ? 9007199254740991LL : INT32_MAX;
-    require(tdlua_lua_integer_value(L, id_index, id) && id > 0 && id <= max_id, "media: invalid RTC target ID");
+    if (!conferenceEntry(operation))
+        require(tdlua_lua_integer_value(L, id_index, id) && id > 0 && id <= max_id, "media: invalid RTC target ID");
     if (lua_isnoneornil(L, opts)) {
         lua_newtable(L);
         opts = lua_gettop(L);
     }
     require(lua_istable(L, opts), "media: expected RTC options table");
-    const bool group = operation == Entry::Join;
+    const bool group = operation == Entry::Join || conferenceEntry(operation);
     RtcOptions config{operation, id};
     config.muted = flag(L, opts, "muted");
-    if (group) {
+    if (operation == Entry::Join) {
         config.invite_hash = stringField(L, opts, "invite_hash");
         require(config.invite_hash.size() <= 256, "media: invite hash too long");
         lua_getfield(L, opts, "participant");
         config.sender = readSender(L, lua_gettop(L));
         lua_pop(L, 1);
+    }
+    if (operation == Entry::JoinConference) {
+        const auto type = lua_istable(L, 2) ? stringField(L, 2, "_") : std::string{};
+        if (type == "inputGroupCallMessage") {
+            lua_Integer chat = 0, message = 0;
+            lua_getfield(L, 2, "chat_id");
+            const auto valid_chat = tdlua_lua_integer_value(L, -1, chat);
+            lua_pop(L, 1);
+            lua_getfield(L, 2, "message_id");
+            const auto valid_message = tdlua_lua_integer_value(L, -1, message);
+            lua_pop(L, 1);
+            require(valid_chat && chat != 0 && chat > -9007199254740992LL && chat < 9007199254740992LL &&
+                valid_message && message > 0 && message < 9007199254740992LL, "media: invalid conference message");
+            config.chat_id = chat;
+            config.message_id = message;
+        } else {
+            if (type == "inputGroupCallLink") config.invite_hash = stringField(L, 2, "link");
+            else if (lua_type(L, 2) == LUA_TSTRING) {
+                std::size_t size = 0;
+                const char *link = lua_tolstring(L, 2, &size);
+                require(size <= max_invite_link, "media: conference link too long");
+                config.invite_hash.assign(link, size);
+            }
+            require(!config.invite_hash.empty() && config.invite_hash.size() <= max_invite_link &&
+                config.invite_hash.find('\0') == std::string::npos, "media: invalid conference input");
+        }
     }
     struct Spec { Kind kind; Direction direction; int index; Format format; };
     std::vector<Spec> specs;
@@ -1799,6 +1871,8 @@ int contextCall(lua_State *L) { return openRtc(L, Entry::Call); }
 int contextAccept(lua_State *L) { return openRtc(L, Entry::Accept); }
 int contextAttach(lua_State *L) { return openRtc(L, Entry::Attach); }
 int contextJoin(lua_State *L) { return openRtc(L, Entry::Join); }
+int contextCreateConference(lua_State *L) { return openRtc(L, Entry::CreateConference); }
+int contextJoinConference(lua_State *L) { return openRtc(L, Entry::JoinConference); }
 #ifdef TDLUA_TESTING
 int engineSmoke(lua_State *L)
 {
@@ -1978,6 +2052,7 @@ void registerModule(lua_State *L)
     const luaL_Reg context[] = {
         {"call", checkedCall<contextCall>}, {"accept", checkedCall<contextAccept>},
         {"attach", checkedCall<contextAttach>}, {"join_video_chat", checkedCall<contextJoin>},
+        {"create_conference", checkedCall<contextCreateConference>}, {"join_conference", checkedCall<contextJoinConference>},
         {"sessions", checkedCall<contextSessions>}, {"session", checkedCall<contextSession>},
 #ifdef TDLUA_TESTING
         {"_local_session", checkedCall<localSession>}, {"_engine_session", checkedCall<engineSession>},

@@ -24,7 +24,7 @@ namespace media { struct RtcUpdate; struct RtcRequest; }
 namespace internal {
 
 enum class Lane { Control, Crypto, Broadcast };
-enum class UpdateKind { Authorization, Option, Call, GroupCall, CallSignal, GroupParticipant };
+enum class UpdateKind { Authorization, Option, Call, GroupCall, CallSignal, GroupParticipant, GroupMembership };
 
 // Small typed projection. A backend can read its own object without copying it
 // into the public mailbox or serializing it for the other backend.
@@ -40,7 +40,7 @@ struct Update {
 };
 
 struct GetOption { std::string name; };
-enum class ReplyKind { Error, Text, Integer, Boolean, Empty, Unsupported, Oversize, Ok, CallId, Group };
+enum class ReplyKind { Error, Text, Integer, Boolean, Empty, Unsupported, Oversize, Ok, CallId, Group, GroupInfo, Bytes };
 struct Reply {
     ReplyKind kind = ReplyKind::Unsupported;
     std::int64_t number = 0;
@@ -81,16 +81,23 @@ public:
         return reply_;
     }
 
-private:
-    friend class Route;
-    void finish(Outcome state, Reply reply = {}) noexcept
+    Reply takeReply()
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (state_ != Outcome::Pending) return;
+        return std::move(reply_);
+    }
+
+private:
+    friend class Route;
+    bool finish(Outcome state, Reply reply = {}) noexcept
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (state_ != Outcome::Pending) return false;
         reply_ = std::move(reply);
         state_ = state;
         completed_ = Clock::now();
         changed_.notify_all();
+        return true;
     }
 
     mutable std::mutex mutex_;
@@ -167,6 +174,8 @@ public:
         friend class Route;
         explicit Scope(const std::shared_ptr<Route> &route) : route_(route) {}
         const std::weak_ptr<Route> route_;
+        Limits in_flight_, peak_;
+        std::uint64_t late_ = 0;
         bool revoked_ = false; // under Route::mutex_
     };
     using Resource = std::shared_ptr<Scope>;
@@ -176,6 +185,8 @@ public:
     struct Options {
         unsigned interests = 0;
         Observer observe;
+        // Receiver-side invalidation only. Runs outside the route lock.
+        Observer invalidate_media;
         std::function<void(LocalState)> on_close;
         std::function<void()> on_settled;
         std::array<Limits, 3> lanes{{Limits(16, 128 * 1024), Limits(32, 512 * 1024),
@@ -279,7 +290,18 @@ public:
         used.bytes += bytes;
         ++in_flight_.requests;
         in_flight_.bytes += bytes;
+        ++resource->in_flight_.requests;
+        resource->in_flight_.bytes += bytes;
+        resource->peak_.requests = std::max(resource->peak_.requests, resource->in_flight_.requests);
+        resource->peak_.bytes = std::max(resource->peak_.bytes, resource->in_flight_.bytes);
         return waiter;
+    }
+
+    struct ScopeUsage { Limits in_flight, peak; std::uint64_t late; };
+    ScopeUsage usage(const Resource &resource) const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return {resource->in_flight_, resource->peak_, resource->late_};
     }
 
     bool hasPending(const Resource &resource) const
@@ -314,17 +336,21 @@ public:
         auto it = pending_.find(id);
         if (it == pending_.end()) return;
         auto &pending = it->second;
-        pending.waiter->finish(valid(pending.resource) ? outcome : Outcome::Revoked,
-                               std::move(reply));
+        const bool delivered = pending.waiter->finish(valid(pending.resource) ? outcome : Outcome::Revoked,
+                                                       std::move(reply));
+        if (!delivered && outcome == Outcome::Completed) ++pending.resource->late_;
         queueContinuation(pending);
         if (outcome == Outcome::Ambiguous) return;
         --in_flight_.requests;
         in_flight_.bytes -= pending.bytes;
+        --pending.resource->in_flight_.requests;
+        pending.resource->in_flight_.bytes -= pending.bytes;
         if (!pending.queued) release(pending.lane, pending.bytes);
+        const bool ring = pending.lane != static_cast<std::size_t>(Lane::Crypto) || !valid(pending.resource);
         pending_.erase(it);
         refreshDemand();
         lock.unlock();
-        if (options_.on_settled) {
+        if (ring && options_.on_settled) {
             try { options_.on_settled(); } catch (...) {}
         }
     }
@@ -371,6 +397,10 @@ public:
     // same option can be replaced. Losing a critical edge revokes the route.
     void publish(Update update) noexcept
     {
+        if (options_.invalidate_media) {
+            try { options_.invalidate_media(update); }
+            catch (...) { close(LocalState::Failed); return; }
+        }
         bool signal = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -513,8 +543,12 @@ private:
         }
         if (terminal && !terminal_) {
             terminal_ = true;
-            for (auto &item : pending_)
-                if (!item.second.queued) release(item.second.lane, item.second.bytes);
+            for (auto &item : pending_) {
+                auto &record = item.second;
+                --record.resource->in_flight_.requests;
+                record.resource->in_flight_.bytes -= record.bytes;
+                if (!record.queued) release(record.lane, record.bytes);
+            }
             pending_.clear();
             in_flight_ = {};
         }

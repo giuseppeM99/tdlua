@@ -347,13 +347,15 @@ private:
 
 class GroupEngine final : public RtcEngine {
 public:
-    GroupEngine(const RtcTracks &tracks, RtcCallbacks callbacks, bool muted, bool screen = false)
+    GroupEngine(const RtcTracks &tracks, RtcCallbacks callbacks, bool muted, bool screen = false, CryptoTransform crypto = {})
         : io_(tracks, !screen), threads_(tgcalls::Threads::getThreads()), mapping_(std::make_shared<AudioMapping>())
     {
         tgcalls::GroupInstanceDescriptor desc{};
         desc.threads = threads_;
         desc.config.need_log = false;
         desc.disableIncomingChannels = screen;
+        desc.isConference = bool(crypto);
+        desc.e2eEncryptDecrypt = std::move(crypto);
         if (!screen) desc.createAudioDeviceModule = io_.admCreator();
         desc.networkStateUpdated = [state = std::move(callbacks.connection)](auto status) {
             if (!state) return;
@@ -468,6 +470,13 @@ std::unique_ptr<RtcEngine> prepareGroup(const RtcTracks &tracks, RtcCallbacks ca
     return std::make_unique<GroupEngine>(tracks, std::move(callbacks), muted);
 }
 
+std::unique_ptr<RtcEngine> prepareConference(const RtcTracks &tracks, RtcCallbacks callbacks, bool muted,
+                                             CryptoTransform crypto)
+{
+    if (!crypto) throw std::invalid_argument("conference requires a media transformer");
+    return std::make_unique<GroupEngine>(tracks, std::move(callbacks), muted, false, std::move(crypto));
+}
+
 std::unique_ptr<RtcEngine> preparePresentation(const std::shared_ptr<Track> &track, RtcCallbacks callbacks)
 {
     RtcTracks tracks;
@@ -484,6 +493,12 @@ bool rtcFactorySmoke()
                            std::make_shared<Track>(Format::video(64, 48, 30), Direction::Sink)};
     auto group = prepareGroup(tracks, {}, true);
     auto screen = preparePresentation(tracks.video_tx, {});
+    try {
+        prepareConference(tracks, {}, true, {});
+        return false;
+    } catch (const std::invalid_argument &) {}
+    auto encrypted = prepareConference(tracks, {}, true,
+        [](const auto &, auto, auto, auto) { return std::vector<std::uint8_t>{}; });
     const auto emit = [](RtcEngine &engine) {
         std::promise<std::pair<std::uint32_t, std::string>> payload;
         engine.joinPayload([&](std::uint32_t source, std::string offer) {
@@ -493,6 +508,9 @@ bool rtcFactorySmoke()
     };
     const auto main_payload = emit(*group);
     const auto screen_payload = emit(*screen);
+    const auto conference_payload = emit(*encrypted);
+    encrypted->stop();
+    encrypted.reset();
     screen->stop();
     screen.reset();
     group->stop();
@@ -509,7 +527,8 @@ bool rtcFactorySmoke()
     auto engine = startPrivate(sample, tracks, {});
     engine->stop();
     return main_payload.first && screen_payload.first && main_payload.first != screen_payload.first &&
-           !main_payload.second.empty() && !screen_payload.second.empty();
+           !main_payload.second.empty() && !screen_payload.second.empty() &&
+           conference_payload.first && !conference_payload.second.empty();
 }
 #endif
 } // namespace tdlua::media

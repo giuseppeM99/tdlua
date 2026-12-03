@@ -1,15 +1,22 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #pragma once
 #include "tdlua/common/internal_route.h"
-#include "tdlua/media/rtc_engine.h"
+#include "tdlua/media/rtc_crypto.h"
 #include "tdlua/media/runtime.h"
 #include <deque>
 #include <map>
 
 namespace tdlua::media {
 
-enum class RtcKind { Private, Group };
-enum class Entry { Attach, Call, Accept, Join };
+enum class RtcKind { Private, Group, Conference };
+enum class Entry { Attach, Call, Accept, Join, CreateConference, JoinConference };
+inline bool conferenceEntry(Entry entry)
+{
+    return entry == Entry::CreateConference || entry == Entry::JoinConference;
+}
+
+const char *rtcKindName(RtcKind kind);
+
 enum class Phase { Pending, Starting, Active, Closing, Closed, Failed };
 enum class RemoteEnd { None, Pending, Confirmed, Uncertain };
 enum class CloseReply { None, Pending, Ok, Error, Unknown };
@@ -21,6 +28,7 @@ struct RtcOptions {
     bool muted = false;
     Sender sender;
     std::string invite_hash;
+    std::int64_t chat_id = 0, message_id = 0;
 };
 
 struct RtcStatus {
@@ -81,6 +89,7 @@ public:
     RtcStatus status() const;
     std::vector<RtcRemoteTrack> remoteTracks() const;
     bool drained() const;
+    std::shared_ptr<ConferenceCrypto> crypto() const;
     const std::shared_ptr<Session> media;
     const RtcOptions options;
 
@@ -108,12 +117,13 @@ private:
     std::uint32_t main_audio_ = 0;
     std::optional<Participant> self_;
     std::shared_ptr<Presentation> presentation_;
+    std::shared_ptr<ConferenceCrypto> crypto_;
+    ConferenceCrypto::Members observed_members_; // actor only
 };
 
 class RtcController final : public std::enable_shared_from_this<RtcController> {
 public:
-    using Send = std::function<std::shared_ptr<internal::Waiter>(const std::shared_ptr<internal::Route> &,
-        const internal::Route::Resource &, const RtcRequest &, std::size_t, internal::Route::Continuation)>;
+    using Send = RtcSend;
     struct Engines {
         std::chrono::milliseconds control_timeout{20000};
         std::function<Protocol()> protocol = privateProtocol;
@@ -122,6 +132,8 @@ public:
         std::function<std::unique_ptr<RtcEngine>(const RtcTracks &, RtcCallbacks, bool)> group = prepareGroup;
         std::function<std::unique_ptr<RtcEngine>(const std::shared_ptr<Track> &, RtcCallbacks)> presentation =
             preparePresentation;
+        std::function<std::unique_ptr<RtcEngine>(const RtcTracks &, RtcCallbacks, bool, CryptoTransform)> conference =
+            prepareConference;
     };
     RtcController(Send sender, std::function<void()> wake, Engines engines);
     void bind(const std::shared_ptr<internal::Route> &route) { route_ = route; }
@@ -133,6 +145,7 @@ public:
     bool startPresentation(const std::shared_ptr<Participation> &call, const std::shared_ptr<Presentation> &screen);
     bool stopPresentation(const std::shared_ptr<Participation> &call, const std::shared_ptr<Presentation> &screen);
     void observe(const internal::Update &update); // I1 route executor
+    void observeCrypto(const internal::Update &update); // receiver, never waits for the actor
     void shutdown(); // I1 route executor, after transport invalidation
 private:
     using Call = std::shared_ptr<Participation>;
@@ -158,11 +171,17 @@ private:
     void createOrAccept(const Call &call);
     void watchOpen(const Call &call);
     void inspectGroup(const Call &call);
+    void identifyConferenceMember(const Call &call);
+    void prepareGroupEngine(const Call &call);
+    void bindConference(const Call &call, int id, std::string payload);
+    void activateGroup(const Call &call, const std::string &payload);
+    void watchGroupPreparation(const Call &call, std::shared_ptr<internal::Waiter> waiter = {});
     void join(const Call &call, std::uint32_t audio, std::string payload);
     void ingestPrivate(const Call &call, const CallSnapshot &known);
     void ingestSignal(const Call &call, std::string data);
     void queueSignal(const Call &call, std::string data);
     void sendNextSignal(const Call &call);
+    void removeNonMembers(const Call &, const ConferenceCrypto::Members &);
     void rebuildGroup(const Call &call);
     void applySubscriptions(const Call &call);
     void closeOnRoute(const Call &call, std::string error = {}, bool remote_terminal = false);
@@ -179,6 +198,11 @@ private:
     std::weak_ptr<internal::Route> route_;
     std::vector<Call> calls_; // route executor only
     std::map<int, KnownCall> known_;
+    // Receiver-side snapshots also cover membership arriving before the join reply.
+    std::mutex conference_mutex_;
+    std::map<int, ConferenceCrypto::Members> memberships_;
+    std::weak_ptr<ConferenceCrypto> live_crypto_;
+    int crypto_call_id_ = 0;
 };
 
 const char *phaseName(Phase phase);

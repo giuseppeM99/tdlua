@@ -14,6 +14,9 @@ struct RtcTracks {
     std::shared_ptr<Track> audio_tx, audio_rx, video_tx, video_rx;
 };
 
+using CryptoTransform = std::function<std::vector<std::uint8_t>(
+    const std::vector<std::uint8_t> &, std::int64_t, bool, std::int32_t)>;
+
 enum class Connection { Connecting, Connected, Reconnecting, Failed };
 
 struct RtcCallbacks {
@@ -46,6 +49,8 @@ Protocol privateProtocol();
 std::unique_ptr<RtcEngine> startPrivate(const CallSnapshot &call, const RtcTracks &tracks,
                                        RtcCallbacks callbacks);
 std::unique_ptr<RtcEngine> prepareGroup(const RtcTracks &tracks, RtcCallbacks callbacks, bool muted);
+std::unique_ptr<RtcEngine> prepareConference(const RtcTracks &tracks, RtcCallbacks callbacks, bool muted,
+                                             CryptoTransform crypto);
 std::unique_ptr<RtcEngine> preparePresentation(const std::shared_ptr<Track> &track, RtcCallbacks callbacks);
 bool rtcFactorySmoke();
 
