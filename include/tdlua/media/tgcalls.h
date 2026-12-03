@@ -28,5 +28,6 @@ struct VideoSource {
     virtual bool push() = 0;
 };
 std::shared_ptr<VideoSource> videoSource(std::shared_ptr<Track> track);
-std::unique_ptr<rtc::VideoSinkInterface<webrtc::VideoFrame>> videoSink(std::shared_ptr<Track> track);
+std::unique_ptr<rtc::VideoSinkInterface<webrtc::VideoFrame>> videoSink(std::shared_ptr<Track> track,
+          std::shared_ptr<const std::atomic<bool>> enabled = {});
 }

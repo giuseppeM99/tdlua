@@ -611,6 +611,24 @@ template <class Value> class Runtime {
         const auto found = entries_.find(id);
         return found != entries_.end() && !found->second.orphan;
     }
+    // A finalizer can hand off TDLib's client-only disposal without issuing
+    // a request itself. The callback owns no facade, VM or media session.
+    bool scheduleDisposal(int id, std::function<void()> dispose)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto found = entries_.find(id);
+        if (!dispose || found == entries_.end() || found->second.orphan ||
+            found->second.terminal || found->second.disposal_queued ||
+            state_ == State::Failed || state_ == State::Stopping)
+            return false;
+        startLocked();
+        disposals_.emplace_back(id, std::move(dispose));
+        found->second.disposal_queued = true;
+        ++generation_;
+        changed_.notify_all();
+        return true;
+    }
+
     void stopAndJoin()
     {
         std::shared_ptr<ReadinessSink> sink;
@@ -1240,7 +1258,7 @@ template <class Value> class Runtime {
     struct Entry {
         std::uint64_t owner = 0;
         std::shared_ptr<Box> box;
-        bool orphan = false, terminal = false;
+        bool orphan = false, terminal = false, disposal_queued = false;
         std::shared_ptr<internal::Route> route;
         std::size_t active_drivers = 0, lifecycle_demands = 0;
         std::size_t watch_demands = 0;
@@ -1470,6 +1488,8 @@ template <class Value> class Runtime {
     void requestStopLocked()
     {
         stop_.store(true);
+        disposals_.clear();
+        for (auto &entry : entries_) entry.second.disposal_queued = false;
         if (state_ == State::Running)
             state_ = State::Stopping;
         // A stopped generation cannot service persistent demand: drop every
@@ -1714,6 +1734,7 @@ template <class Value> class Runtime {
             }
             state_ = State::Failed;
             stop_.store(true);
+            disposals_.clear();
             receiving_ = false;
             // Failure is terminal for every lease; later releases become no-ops.
             watch_tokens_.clear();
@@ -1745,9 +1766,23 @@ template <class Value> class Runtime {
                 {
                     std::unique_lock<std::mutex> lock(mutex_);
                     changed_.wait(lock, [this] {
-                        return stop_.load() || demandCountLocked() != 0;
+                        return stop_.load() || !disposals_.empty() || demandCountLocked() != 0;
                     });
                     if (stop_.load()) break;
+                    if (!disposals_.empty()) {
+                        auto disposal = std::move(disposals_.front());
+                        disposals_.pop_front();
+                        auto found = entries_.find(disposal.first);
+                        if (found != entries_.end()) found->second.disposal_queued = false;
+                        lock.unlock();
+                        try {
+                            disposal.second();
+                        } catch (...) {
+                            // The finalizer retains its bounded terminal wait.
+                            // This client's send failure must not stop receive for peers.
+                        }
+                        continue;
+                    }
                     observed_generation = generation_;
                     const bool continuous = hasContinuousDemandLocked();
                     if (!continuous)
@@ -1826,6 +1861,7 @@ template <class Value> class Runtime {
     std::shared_ptr<internal::Budget> internal_budget_;
     std::condition_variable changed_;
     std::map<int, Entry> entries_;
+    std::deque<std::pair<int, std::function<void()>>> disposals_;
     std::map<std::uint64_t, int> driver_tokens_;
     std::map<std::uint64_t, int> watch_tokens_;
     std::shared_ptr<ReadinessSink> sink_;

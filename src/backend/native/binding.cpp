@@ -886,6 +886,9 @@ static int call(lua_State *L)
             }
             request = codec_error_request(error);
         }
+#ifdef TDLUA_MEDIA_ENABLED
+        if (!codec_error && request->get_id() == td::td_api::close::ID) td->closeMediaBeforeTransport();
+#endif
         if (fire_and_forget) {
             const std::uint64_t id = td->dispatcher().registerRawRequest();
             tdlua::submit(td->dispatcher(), td->transport(), id, std::move(request));

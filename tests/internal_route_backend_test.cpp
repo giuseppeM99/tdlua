@@ -75,6 +75,13 @@ public:
         if (luaL_dostring(lua, chunk) != LUA_OK)
             throw std::runtime_error(lua_tostring(lua, -1));
     }
+    bool truth(const char *chunk)
+    {
+        run(chunk);
+        const bool value = lua_toboolean(lua, -1) != 0;
+        lua_pop(lua, 1);
+        return value;
+    }
     Client &client(const char *name)
     {
         lua_getglobal(lua, name);
@@ -347,12 +354,136 @@ static void integratedRoute()
 }
 #endif
 
+#ifdef TDLUA_MEDIA_ENABLED
+#ifndef TDLUA_TEST_BACKEND_JSON
+extern "C" void tdlua_native_test_inject_rtc_call(int client, int call, int terminal);
+#endif
+static void injectPendingCall(int client, int call, bool terminal = false)
+{
+#ifdef TDLUA_TEST_BACKEND_JSON
+    Backend::instance().injectReceivedForTesting(client, {{"@type", "updateCall"},
+        {"call", {{"@type", "call"}, {"id", call}, {"user_id", 789}, {"is_outgoing", false},
+                 {"is_video", false}, {"state", {{"@type", terminal ? "callStateError" : "callStatePending"}}}}}});
+#else
+    tdlua_native_test_inject_rtc_call(client, call, terminal);
+#endif
+}
+
+static void rtcClientClose()
+{
+    const char *modes[] = {
+        "local r=c:close(); if type(r)=='userdata' then r=r:wait(3) end; assert(r and r._=='ok')",
+        "local r=c:execute{_='close'}:wait(3); assert(r and r._=='ok')",
+        "c=nil; collectgarbage('collect'); collectgarbage('collect')",
+    };
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        Vm vm;
+        vm.run(R"(
+            c=tdlua()
+            calls=assert(c:media())
+            public_pending=false
+            c:on('updateCall',function() public_pending=true end)
+        )");
+        injectPendingCall(vm.client("c").clientIdForTesting(), 91);
+        vm.run(R"(
+            for i=1,20 do
+                if public_pending then break end
+                c:receive(0.05)
+            end
+            assert(public_pending)
+            s=calls:attach('private',91)
+            for i=1,20 do
+                if s:state().signaling_confirmed then break end
+                c:receive(0.05)
+            end
+            assert(s:state().signaling_confirmed)
+        )");
+        vm.run(modes[mode]);
+        if (mode < 2) vm.run(R"(
+            for i=1,40 do
+                if c:isClosed() then break end
+                c:receive(0.05)
+            end
+            assert(c:isClosed())
+        )");
+        check(until([&] { return vm.truth("return s:drained()"); }),
+              "client shutdown drains native RTC session");
+        if (mode == 0) {
+            // The real offline TDLib client rejects discardCall. Its correlated
+            // error proves the request reached TDLib before close changed state.
+            vm.run("assert(s:state().close_reply=='error' and s:state().remote_cleanup=='uncertain')");
+        } else {
+            vm.run("assert(s:state().close_reply=='none' and s:state().remote_cleanup=='uncertain')");
+        }
+    }
+    {
+        Vm vm;
+        vm.run("c=tdlua()");
+        const auto owner = std::this_thread::get_id();
+        auto thread = std::make_shared<std::promise<std::thread::id>>();
+        auto ran = thread->get_future();
+        auto &engine = Backend::instance().engine();
+        check(engine.scheduleDisposal(vm.client("c").clientIdForTesting(),
+              [thread] { thread->set_value(std::this_thread::get_id()); }), "native disposal admitted");
+        check(ran.wait_for(Ms(750)) == std::future_status::ready && ran.get() != owner,
+              "finalizer handoff runs on the receiver even without ordinary demand");
+    }
+    std::cout << "PASS ordered, forced and GC client close with a managed RTC session\n";
+}
+
+static void projectedRtcUpdates()
+{
+    Vm vm;
+    vm.run(R"(
+        c = tdlua()
+        calls = assert(c:media())
+        updates = 0
+        c:on("updateCall", function(u) if u.call.id == 90 then updates = updates + 1 end end)
+    )");
+    const int id = vm.client("c").clientIdForTesting();
+    injectPendingCall(id, 90);
+    vm.run(R"(
+        for i=1,20 do
+            if updates==1 then break end
+            c:receive(0.05)
+        end
+        assert(updates==1)
+        assert(calls:session("private",90)==nil, "unsolicited update cannot adopt call")
+        s=calls:attach("private",90)
+        f=s:ready()
+        for i=1,20 do
+            if s:state().signaling_confirmed then break end
+            c:receive(0.05)
+        end
+        assert(s:state().lifecycle=="pending" and s:state().signaling_confirmed)
+        assert(not f:ready())
+    )");
+    injectPendingCall(id, 90, true);
+    // The test pokes no Lua function while the controller consumes the terminal.
+    std::this_thread::sleep_for(std::chrono::milliseconds(2050));
+    vm.run(R"(
+        assert(s:state().lifecycle=="closed" and s:drained())
+        assert(updates==1)
+        for i=1,20 do
+            if updates==2 and f:ready() then break end
+            c:receive(0.05)
+        end
+        assert(updates==2 and f:ready())
+    )");
+    std::cout << "PASS typed RTC projection before raw retention, explicit attach and owner paused\n";
+}
+#endif
+
 int main()
 {
     try {
         publicHandlers();
 #ifndef TDLUA_I1_BASELINE
         integratedRoute();
+#ifdef TDLUA_MEDIA_ENABLED
+        projectedRtcUpdates();
+        rtcClientClose();
+#endif
 #endif
     } catch (const std::exception &error) {
         std::cerr << "FAIL " << error.what() << '\n';

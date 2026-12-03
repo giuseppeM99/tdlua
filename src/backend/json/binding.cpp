@@ -771,6 +771,9 @@ static int call(lua_State *L)
             return 1;
         }
 
+#ifdef TDLUA_MEDIA_ENABLED
+        if (request["@type"] == "close") td->closeMediaBeforeTransport();
+#endif
         if (fire_and_forget) {
             const std::uint64_t id = td->dispatcher().registerRawRequest();
             tdlua::submit(td->dispatcher(), td->transport(), id, std::move(request));

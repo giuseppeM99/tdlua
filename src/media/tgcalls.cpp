@@ -2,6 +2,7 @@
 #include "tdlua/media/tgcalls.h"
 
 #include "tgcalls/FakeAudioDeviceModule.h"
+#include "api/video/i420_buffer.h"
 #include "common_video/include/video_frame_buffer.h"
 #include "media/base/video_broadcaster.h"
 #include "pc/video_track_source.h"
@@ -32,10 +33,13 @@ public:
     explicit Recorder(std::shared_ptr<Track> track) : track_(std::move(track)) {}
     tgcalls::AudioFrame Record() override
     {
-        auto source = track_->tryEndpoint();
+        auto access = track_->tryEndpoint();
+        auto source = access.value;
         // Keep any remainder across the 10 ms requests. A detached endpoint
         // changes identity and invalidates the remainder before it is read.
-        if (source != source_) { current_.reset(); offset_ = 0; source_ = source; }
+        if (access.status != Track::Access::Status::Contended && source != source_) {
+            current_.reset(); offset_ = 0; source_ = source;
+        }
         auto *dst = reinterpret_cast<std::uint8_t *>(samples_.data());
         std::size_t written = 0;
         while (source && written < 960) {
@@ -83,7 +87,7 @@ public:
         if (!samples.audio_samples || samples.num_channels != 1 ||
             samples.bytes_per_sample != 2 || samples.samples_per_sec != 48000 ||
             !samples.num_samples || samples.num_samples > 480) return false;
-        auto sink = track_->tryEndpoint();
+        auto sink = track_->tryEndpoint().value;
         if (!sink) return false;
         const auto bytes = samples.num_samples * 2;
         auto frame = sink->reserve(bytes, true);
@@ -103,18 +107,21 @@ private:
 
 class VideoRx final : public rtc::VideoSinkInterface<webrtc::VideoFrame> {
 public:
-    explicit VideoRx(std::shared_ptr<Track> track) : track_(std::move(track)) {}
+    VideoRx(std::shared_ptr<Track> track, std::shared_ptr<const std::atomic<bool>> enabled)
+        : track_(std::move(track)), enabled_(std::move(enabled)) {}
     void OnFrame(const webrtc::VideoFrame &video) override
     {
-        const auto &format = track_->format;
-        if (video.width() != int(format.width) || video.height() != int(format.height) ||
-            video.rotation() != webrtc::kVideoRotation_0) return;
-        auto sink = track_->tryEndpoint();
-        if (!sink) return;
-        auto output = sink->reserve(format.unit, true);
-        if (!output) return;
+        if (enabled_ && !enabled_->load()) return;
         const auto input = video.video_frame_buffer()->GetI420();
-        if (!input) return;
+        const int width = video.width(), height = video.height();
+        if (!input || width < 2 || height < 2 || width > 4096 || height > 2160 ||
+            width % 2 || height % 2) return;
+        const auto format = Format::video(unsigned(width), unsigned(height), track_->format.fps);
+        track_->observeVideoFormat(format, unsigned(video.rotation()));
+        auto sink = track_->tryEndpoint().value;
+        if (!sink) return;
+        auto output = sink->reserveVideo(format, unsigned(video.rotation()));
+        if (!output) return;
         auto dst = output->data.data();
         auto plane = [&](const std::uint8_t *src, int stride, unsigned w, unsigned h) {
             for (unsigned row = 0; row < h; ++row, src += stride, dst += w)
@@ -125,10 +132,11 @@ public:
         plane(input->DataV(), input->StrideV(), format.width / 2, format.height / 2);
         output->bytes = format.unit;
         output->timestamp = Clock::now(); // local arrival, not a transport clock
-        sink->push(std::move(output), true);
+        if (!enabled_ || enabled_->load()) sink->push(std::move(output), true);
     }
 private:
     const AdapterTrack track_;
+    const std::shared_ptr<const std::atomic<bool>> enabled_;
 };
 
 class WebRtcSource : public webrtc::VideoTrackSource {
@@ -148,7 +156,7 @@ public:
     webrtc::VideoTrackSourceInterface &interface() override { return *source_; }
     bool push() override
     {
-        auto source = track_->tryEndpoint();
+        auto source = track_->tryEndpoint().value;
         auto frame = source ? source->pull(true) : nullptr;
         if (!frame) { if (source) source->underrun(); return false; }
         const int w = int(track_->format.width), h = int(track_->format.height);
@@ -287,9 +295,10 @@ std::shared_ptr<VideoSource> videoSource(std::shared_ptr<Track> track)
 {
     return std::make_shared<VideoTx>(std::move(track));
 }
-std::unique_ptr<rtc::VideoSinkInterface<webrtc::VideoFrame>> videoSink(std::shared_ptr<Track> track)
+std::unique_ptr<rtc::VideoSinkInterface<webrtc::VideoFrame>> videoSink(
+        std::shared_ptr<Track> track, std::shared_ptr<const std::atomic<bool>> enabled)
 {
-    return std::make_unique<VideoRx>(std::move(track));
+    return std::make_unique<VideoRx>(std::move(track), std::move(enabled));
 }
 
 bool nativeSmoke()
@@ -352,12 +361,43 @@ bool nativeSmoke()
         !std::all_of(frame->data.begin(), frame->data.end(), [](auto x) { return x == 0x71; }))
         return false;
     frame.reset();
+
+    // Exercise decoded-frame metadata independently of the sender's nominal
+    // geometry. A raw recorder must reject the change, while a callback gets
+    // a new frame descriptor with the original presentation rotation.
+    auto dynamic = session->add(format, Direction::Sink);
+    Options callback;
+    callback.format = format;
+    callback.direction = Direction::Sink;
+    callback.dynamic_video = true;
+    auto flexible = std::make_shared<Endpoint>(callback);
+    if (!dynamic->attach(flexible, budget)) return false;
+    auto changing = videoSink(dynamic);
+    auto picture = webrtc::VideoFrame::Builder()
+        .set_video_frame_buffer(webrtc::I420Buffer::Create(96, 72))
+        .set_rotation(webrtc::kVideoRotation_90).build();
+    changing->OnFrame(picture);
+    auto changed = flexible->pull();
+    if (!changed || !changed->video_format || changed->video_format->width != 96 ||
+        changed->video_format->height != 72 || changed->rotation != 90 ||
+        changed->bytes != 96 * 72 * 3 / 2) return false;
+    changed.reset();
+    sink->OnFrame(picture);
+    if (vrx->endpoint()->pull()) return false;
+    if (!session->start()) return false;
+    const auto limit = Clock::now() + 200ms;
+    while (vrx->endpoint()->state() == State::Active && Clock::now() < limit)
+        std::this_thread::sleep_for(2ms);
+    if (vrx->endpoint()->error() != "incompatible_video_format") return false;
+    changing.reset();
     session->stop();
     if (session->drained() || !held.buffer || endpoint->stats().bytes < format.unit) return false;
     source.reset();
     sink.reset();
     if (session->drained()) return false;
     held.buffer = nullptr;
+    const auto drain_limit = Clock::now() + 200ms;
+    while (!session->drained() && Clock::now() < drain_limit) std::this_thread::sleep_for(2ms);
     return endpoint->stats().bytes == 0 && session->drained();
 }
 }

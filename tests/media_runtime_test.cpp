@@ -10,6 +10,20 @@
 using namespace tdlua::media;
 using namespace std::chrono_literals;
 
+#ifdef TDLUA_TESTING
+namespace tdlua::media {
+struct TrackTestProbe {
+    static Track::Access contention(Track &track) {
+        Track::Access result;
+        std::lock_guard lock(track.mutex_);
+        std::thread media([&] { result = track.tryEndpoint(); });
+        media.join();
+        return result;
+    }
+};
+}
+#endif
+
 namespace {
 void check(bool value, const char *description)
 {
@@ -124,6 +138,30 @@ void buffering()
     check(fixed->stats().target == 3, "fixed does not adapt");
 }
 
+#ifdef TDLUA_TESTING
+void attachmentContention()
+{
+    Options options;
+    options.direction = Direction::Sink;
+    options.policy = Policy::Integrity;
+    auto session = std::make_shared<Session>(clientBudget(), [] {});
+    auto track = session->add(Format::audio(), Direction::Sink);
+    auto ep = std::make_shared<Endpoint>(options);
+    check(track->tryEndpoint().status == Track::Access::Status::Absent, "attachment absence");
+    check(track->attach(ep, session->budget()), "attach integrity sink");
+    check(TrackTestProbe::contention(*track).status == Track::Access::Status::Contended,
+          "RT access reports contention");
+    check(session->start(), "start session worker");
+    const auto deadline = Clock::now() + 500ms;
+    while (ep->state() == State::Active && Clock::now() < deadline) std::this_thread::sleep_for(1ms);
+    check(ep->error() == "attachment_contention" && ep->stats().drops == 1 &&
+          track->attachmentContention() == 1, "integrity recorder exposes attachment loss");
+    session->stop();
+    while (!session->drained() && Clock::now() < deadline) std::this_thread::sleep_for(1ms);
+    check(session->drained(), "contended worker drains");
+}
+#endif
+
 void engineWorker()
 {
     auto budget = clientBudget();
@@ -154,6 +192,9 @@ int main()
         replacementBudget();
         buffering();
         engineWorker();
+#ifdef TDLUA_TESTING
+        attachmentContention();
+#endif
         std::cout << "PASS overflow, aggregate budget, retained frames, buffering and engine mode\n";
     } catch (const std::exception &error) {
         std::cerr << "FAIL " << error.what() << '\n';

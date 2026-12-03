@@ -1,0 +1,759 @@
+// SPDX-License-Identifier: BSD-3-Clause
+#include "tdlua/media/rtc_controller.h"
+
+#include <algorithm>
+#include <set>
+#include <thread>
+
+namespace tdlua::media {
+namespace in = internal;
+using Op = RtcRequest::Op;
+
+Participation::Participation(RtcOptions config, RtcTracks tracks, std::shared_ptr<Session> session,
+                             std::shared_ptr<in::Route> route, in::Route::Resource scope)
+    : media(std::move(session)), options(std::move(config)), tracks_(std::move(tracks)),
+      scope_(std::move(scope)), route_(std::move(route))
+{
+    status_.muted = options.muted;
+    status_.kind = options.entry == Entry::Join ? RtcKind::Group : RtcKind::Private;
+    if (options.entry != Entry::Call) status_.id = int(options.target);
+}
+
+RtcStatus Participation::status() const { std::lock_guard lock(mutex_); return status_; }
+std::vector<RtcRemoteTrack> Participation::remoteTracks() const
+{
+    std::lock_guard lock(mutex_);
+    return remote_tracks_;
+}
+
+bool Participation::drained() const
+{
+    const auto state = status();
+    auto route = route_.lock();
+    return (state.phase == Phase::Closed || state.phase == Phase::Failed) &&
+           state.engine_stopped && (!route || !route->hasPending(scope_)) && media->drained();
+}
+
+RtcController::RtcController(Send sender, std::function<void()> wake, Engines engines)
+    : sender_(std::move(sender)), wake_(std::move(wake)), engines_(std::move(engines)) {}
+
+void RtcController::change(const Call &call, const std::function<void(RtcStatus &)> &write)
+{
+    {
+        std::lock_guard lock(call->mutex_);
+        write(call->status_);
+        ++call->status_.serial;
+    }
+    wake_();
+}
+
+bool RtcController::post(const Call &call, std::function<void()> run)
+{
+    auto route = route_.lock();
+    return route && route->post(call->scope_, std::move(run));
+}
+
+bool RtcController::open(const Call &call)
+{
+    return post(call, [self = shared_from_this(), call] {
+        try { self->begin(call); }
+        catch (...) { self->closeOnRoute(call, "RTC startup failed"); }
+    });
+}
+
+bool RtcController::close(const Call &call)
+{
+    if (call->drained()) return true;
+    return post(call, [self = shared_from_this(), call] { self->closeOnRoute(call); });
+}
+
+bool RtcController::setPrivateMute(const Call &call, bool muted)
+{
+    if (call->status().kind != RtcKind::Private) return false;
+    return post(call, [self = shared_from_this(), call, muted] {
+        if (call->closing_) return;
+        if (call->engine_) call->engine_->setMuted(muted);
+        self->change(call, [muted](auto &s) { s.muted = muted; });
+    });
+}
+
+RtcController::Call RtcController::find(RtcKind kind, int id) const
+{
+    for (const auto &call : calls_) {
+        const auto state = call->status();
+        if (!call->settled_ && state.kind == kind && state.id == id) return call;
+    }
+    return {};
+}
+
+std::shared_ptr<in::Waiter> RtcController::send(const Call &call, const RtcRequest &command,
+                                               std::size_t limit, Finish done)
+{
+    auto route = route_.lock();
+    if (!route) return {};
+    try {
+        return sender_(route, call->scope_, command, limit,
+            [self = weak_from_this(), weak = std::weak_ptr(call), done = std::move(done)](const auto &waiter) {
+                if (auto controller = self.lock())
+                    if (auto target = weak.lock()) done(target, waiter.outcome(), waiter.reply());
+            });
+    } catch (...) {
+        return {};
+    }
+}
+
+void RtcController::begin(const Call &call)
+{
+    std::erase_if(calls_, [](const auto &entry) { return entry->drained(); });
+    const auto state = call->status();
+    if (calls_.size() == 4 || (state.id && find(state.kind, state.id))) {
+        closeOnRoute(call, "RTC participation already managed or capacity reached");
+        return;
+    }
+    calls_.push_back(call);
+    if (call->options.entry == Entry::Join) {
+        inspectGroup(call);
+    } else if (call->options.entry == Entry::Attach) {
+        const auto it = known_.find(state.id);
+        if (it == known_.end() || it->second.state.state != CallSnapshot::State::Pending ||
+            it->second.state.video != call->options.video) {
+            closeOnRoute(call, "private attach requires a matching pending TDLib call");
+            return;
+        }
+        // Explicit attach authorizes the user to close this participation,
+        // but a failed attach never compensates someone else's raw request.
+        change(call, [](auto &s) { s.signaling_confirmed = true; });
+    } else {
+        createOrAccept(call);
+    }
+}
+
+void RtcController::createOrAccept(const Call &call)
+{
+    const bool outgoing = call->options.entry == Entry::Call;
+    const auto state = call->status();
+    if (!outgoing) {
+        const auto known = known_.find(state.id);
+        if (known == known_.end() || known->second.state.outgoing ||
+            known->second.state.state != CallSnapshot::State::Pending ||
+            known->second.state.video != call->options.video) {
+            closeOnRoute(call, "accept requires a matching incoming pending TDLib call");
+            return;
+        }
+    }
+    RtcRequest command{outgoing ? Op::Create : Op::Accept};
+    command.user = call->options.target;
+    command.call_id = state.id;
+    command.video = call->options.video;
+    command.protocol = engines_.protocol();
+    call->opening_ = true;
+    call->opening_request_ = send(call, command, 1024,
+        [this, outgoing](const Call &target, auto outcome, const auto &reply) {
+            target->opening_ = false;
+            target->opening_request_.reset();
+            const bool success = outcome == in::Outcome::Completed &&
+                (outgoing ? (reply.kind == in::ReplyKind::CallId && reply.number > 0 && reply.number <= INT32_MAX)
+                          : reply.kind == in::ReplyKind::Ok);
+            if (!success) {
+                if (outcome == in::Outcome::Ambiguous)
+                    change(target, [](auto &s) { s.remote = RemoteEnd::Uncertain; });
+                closeOnRoute(target, reply.kind == in::ReplyKind::Error ? reply.text : "private control request failed");
+                return;
+            }
+            if (outgoing) {
+                const auto id = int(reply.number);
+                if (find(RtcKind::Private, id)) {
+                    change(target, [id](auto &s) { s.id = id; s.remote = RemoteEnd::Uncertain; });
+                    closeOnRoute(target, "createCall returned an already managed id");
+                    return;
+                }
+                change(target, [id](auto &s) { s.id = id; });
+            }
+            target->owns_remote_ = true;
+            change(target, [](auto &s) { s.signaling_confirmed = true; });
+            const auto update = known_.find(target->status().id);
+            if (update != known_.end() && update->second.state.state == CallSnapshot::State::Terminal)
+                target->known_terminal_ = true;
+            if (target->closing_) sendClose(target);
+            else if (update != known_.end()) ingestPrivate(target, update->second.state);
+        });
+    if (!call->opening_request_) {
+        call->opening_ = false;
+        closeOnRoute(call, "private control request rejected locally");
+    } else watchOpen(call);
+}
+
+void RtcController::watchOpen(const Call &call)
+{
+    auto route = route_.lock();
+    if (!route) return;
+    if (route->postAt(call->scope_, Clock::now() + engines_.control_timeout,
+                      [this, weak = std::weak_ptr(call)] {
+        if (auto target = weak.lock()) {
+            if (!target->opening_request_ || target->opening_request_->outcome() != in::Outcome::Pending) return;
+            change(target, [](auto &s) { s.remote = RemoteEnd::Uncertain; });
+            closeOnRoute(target, "TDLib control deadline expired");
+        }
+    })) return;
+    change(call, [](auto &s) { s.remote = RemoteEnd::Uncertain; });
+    closeOnRoute(call, "RTC deadline queue unavailable");
+}
+
+void RtcController::inspectGroup(const Call &call)
+{
+    RtcRequest request{Op::GetGroup};
+    request.call_id = call->status().id;
+    const auto waiter = send(call, request, 1024, [this](const Call &target, auto outcome, const auto &reply) {
+        if (target->closing_) return;
+        if (outcome != in::Outcome::Completed || reply.kind != in::ReplyKind::Group || !reply.rtc) {
+            closeOnRoute(target, "getGroupCall did not return the RTC chat");
+            return;
+        }
+        const auto &group = reply.rtc->group;
+        if (group.id != target->status().id || !group.active || !group.video_chat ||
+            group.live_story || group.rtmp || group.joined || group.need_rejoin) {
+            closeOnRoute(target, "unsupported video chat or participation already exists");
+            return;
+        }
+        try {
+            change(target, [](auto &s) { s.phase = Phase::Starting; s.engine_stopped = false; });
+            target->engine_ = engines_.group(target->tracks_, callbacks(target), target->options.muted);
+            target->engine_->joinPayload([self = weak_from_this(), weak = std::weak_ptr(target)]
+                                         (std::uint32_t audio, std::string payload) {
+                if (auto owner = self.lock()) if (auto session = weak.lock()) {
+                    if (!session->accepts_engine_events_) return;
+                    if (!owner->post(session, [owner, session, audio, payload = std::move(payload)]() mutable {
+                        owner->join(session, audio, std::move(payload));
+                    })) if (auto route = owner->route_.lock()) route->close(in::LocalState::Overflow);
+                }
+            });
+        } catch (...) { closeOnRoute(target, "group factory failed"); }
+    });
+    if (!waiter) {
+        closeOnRoute(call, "getGroupCall rejected locally");
+        return;
+    }
+    if (auto route = route_.lock()) {
+        if (route->postAt(call->scope_, Clock::now() + engines_.control_timeout,
+                          [this, weak = std::weak_ptr(call), waiter] {
+            if (auto target = weak.lock()) {
+                if (target->closing_ || target->opening_ || target->status().signaling_confirmed) return;
+                closeOnRoute(target, waiter->outcome() == in::Outcome::Pending
+                    ? "getGroupCall deadline expired" : "RTC join payload deadline expired");
+            }
+        })) return;
+    }
+    closeOnRoute(call, "RTC preparation deadline queue unavailable");
+}
+
+void RtcController::join(const Call &call, std::uint32_t audio, std::string payload)
+{
+    if (call->closing_) return;
+    if (!audio || payload.empty() || payload.size() > max_join_payload) {
+        closeOnRoute(call, "invalid engine join payload");
+        return;
+    }
+    RtcRequest request{Op::Join};
+    request.call_id = call->status().id;
+    request.sender = call->options.sender;
+    request.invite_hash = call->options.invite_hash;
+    request.audio = audio;
+    request.payload = std::move(payload);
+    request.muted = call->options.muted;
+    request.video = call->options.video;
+    call->opening_ = true;
+    call->opening_request_ = send(call, request, max_join_payload, [this](const Call &target, auto outcome, const auto &reply) {
+        target->opening_ = false;
+        target->opening_request_.reset();
+        if (outcome != in::Outcome::Completed || reply.kind != in::ReplyKind::Text) {
+            if (outcome == in::Outcome::Ambiguous || reply.kind == in::ReplyKind::Oversize)
+                change(target, [](auto &s) { s.remote = RemoteEnd::Uncertain; });
+            closeOnRoute(target, reply.kind == in::ReplyKind::Error ? reply.text : "joinVideoChat failed");
+            return;
+        }
+        target->owns_remote_ = true;
+        change(target, [](auto &s) { s.signaling_confirmed = true; });
+        if (target->closing_) { sendClose(target); return; }
+        try {
+            if (!target->engine_->applyJoin(reply.text) || !target->media->start()) {
+                closeOnRoute(target, "RTC join response could not be applied");
+                return;
+            }
+            change(target, [](auto &s) { s.phase = Phase::Active; });
+            RtcRequest list{Op::LoadParticipants};
+            list.call_id = target->status().id;
+            send(target, list, 1024, [](const Call &, auto, const auto &) {});
+            rebuildGroup(target);
+        } catch (...) { closeOnRoute(target, "RTC join activation failed"); }
+    });
+    if (!call->opening_request_) {
+        call->opening_ = false;
+        closeOnRoute(call, "joinVideoChat rejected locally");
+    } else watchOpen(call);
+}
+
+void RtcController::ingestPrivate(const Call &call, const CallSnapshot &known)
+{
+    if (known.state == CallSnapshot::State::Terminal) {
+        closeOnRoute(call, {}, true);
+        return;
+    }
+    if (known.state == CallSnapshot::State::HangingUp) {
+        call->external_leaving_ = true;
+        closeOnRoute(call);
+        return;
+    }
+    if (call->closing_ || call->opening_ || call->engine_ || known.state != CallSnapshot::State::Ready)
+        return;
+    if (call->options.video != known.video ||
+        (call->options.entry == Entry::Call && (!known.outgoing || known.user != call->options.target)) ||
+        (call->options.entry == Entry::Accept && known.outgoing)) {
+        closeOnRoute(call, "private call identity or video mode changed");
+        return;
+    }
+    auto &cache = known_.at(known.id);
+    if (cache.incomplete) {
+        closeOnRoute(call, "private signaling backlog overflow");
+        return;
+    }
+    try {
+        change(call, [](auto &s) { s.phase = Phase::Starting; s.engine_stopped = false; });
+        call->engine_ = engines_.private_call(known, call->tracks_, callbacks(call));
+        call->engine_->setMuted(call->status().muted);
+        if (!call->media->start()) throw std::runtime_error("media worker capacity");
+        for (auto &data : cache.signals) call->engine_->signal(std::move(data));
+        cache.signals.clear();
+        cache.bytes = 0;
+        cache.state.key.clear();
+        change(call, [](auto &s) { s.phase = Phase::Active; });
+    } catch (...) { closeOnRoute(call, "private engine startup failed"); }
+}
+
+void RtcController::ingestSignal(const Call &call, std::string data)
+{
+    if (call->closing_) return;
+    if (data.empty()) {
+        closeOnRoute(call, "invalid or oversized private signaling data");
+        return;
+    }
+    if (call->engine_) {
+        call->engine_->signal(std::move(data));
+        return;
+    }
+    auto &cache = known_[call->status().id];
+    if (cache.signals.size() == 16 || cache.bytes + data.size() > 64 * 1024) {
+        cache.incomplete = true;
+        closeOnRoute(call, "private signaling backlog overflow");
+        return;
+    }
+    cache.bytes += data.size();
+    cache.signals.push_back(std::move(data));
+}
+
+RtcCallbacks RtcController::callbacks(const Call &call)
+{
+    auto enqueue = [self = weak_from_this(), weak = std::weak_ptr(call)](auto run) {
+        try {
+            if (auto owner = self.lock()) if (auto target = weak.lock()) {
+                if (!target->accepts_engine_events_) return;
+                if (!owner->post(target, [owner, target, run = std::move(run)]() mutable { run(*owner, target); }))
+                    if (auto route = owner->route_.lock()) route->close(in::LocalState::Overflow);
+            }
+        } catch (...) {
+            if (auto owner = self.lock()) if (auto route = owner->route_.lock()) route->close(in::LocalState::Failed);
+        }
+    };
+    return {
+        [enqueue](Connection connection) {
+            enqueue([connection](auto &owner, const auto &target) { owner.handleEngineState(target, connection); });
+        },
+        [enqueue](std::string data) {
+            enqueue([data = std::move(data)](auto &owner, const auto &target) mutable {
+                owner.queueSignal(target, std::move(data));
+            });
+        }
+    };
+}
+
+void RtcController::queueSignal(const Call &call, std::string data)
+{
+    if (call->closing_) return;
+    if (data.empty() || data.size() > max_signal) {
+        closeOnRoute(call, "invalid or oversized outgoing private signaling data");
+        return;
+    }
+    // ICE may publish many small candidates in one actor turn. Keep a
+    // bounded FIFO and submit the next candidate only after TDLib answers.
+    if (call->outgoing_signals_.size() == 128 ||
+        call->outgoing_signal_bytes_ + data.size() > 256 * 1024) {
+        closeOnRoute(call, "private signaling queue overflow");
+        return;
+    }
+    call->outgoing_signal_bytes_ += data.size();
+    call->outgoing_signals_.push_back(std::move(data));
+    sendNextSignal(call);
+}
+
+void RtcController::sendNextSignal(const Call &call)
+{
+    if (call->closing_ || call->signaling_in_flight_ || call->outgoing_signals_.empty()) return;
+    RtcRequest request{Op::Signal};
+    request.call_id = call->status().id;
+    request.payload = std::move(call->outgoing_signals_.front());
+    call->outgoing_signals_.pop_front();
+    call->outgoing_signal_bytes_ -= request.payload.size();
+    call->signaling_in_flight_ = true;
+    if (!send(call, request, 1024, [this](const Call &target, auto outcome, const auto &reply) {
+        target->signaling_in_flight_ = false;
+        if (target->closing_) return;
+        if (outcome != in::Outcome::Completed || reply.kind != in::ReplyKind::Ok) {
+            closeOnRoute(target, reply.kind == in::ReplyKind::Error ? reply.text : "TDLib rejected private signaling");
+            return;
+        }
+        sendNextSignal(target);
+    })) {
+        call->signaling_in_flight_ = false;
+        closeOnRoute(call, "private signaling send rejected locally");
+    }
+}
+
+void RtcController::handleEngineState(const Call &call, Connection connection)
+{
+    if (call->closing_) return;
+    if (connection == Connection::Connected && call->first_connected_ == Clock::time_point{})
+        call->first_connected_ = Clock::now();
+    change(call, [connection](auto &s) {
+        s.transport = connection;
+        if (connection == Connection::Connected && s.phase == Phase::Active) s.was_ready = true;
+    });
+    if (connection == Connection::Failed) closeOnRoute(call, "RTC engine reported failure");
+}
+
+void RtcController::observe(const in::Update &update)
+{
+    if (!update.rtc) return;
+    const auto id = int(update.local_id);
+    const auto &data = *update.rtc;
+    if (update.kind == in::UpdateKind::Call || update.kind == in::UpdateKind::CallSignal) {
+        auto call = find(RtcKind::Private, id);
+        if (!known_.contains(id) && known_.size() >= 32) {
+            const auto reclaim = std::find_if(known_.begin(), known_.end(), [&](const auto &item) {
+                return !find(RtcKind::Private, item.first);
+            });
+            if (reclaim == known_.end()) return;
+            known_.erase(reclaim);
+        }
+        auto &cache = known_[id];
+        if (update.kind == in::UpdateKind::Call) {
+            if (cache.state.id && cache.state.state == CallSnapshot::State::Terminal) return;
+            cache.state = data.call;
+            if (call) ingestPrivate(call, cache.state);
+            if (cache.state.state == CallSnapshot::State::Terminal) {
+                cache.signals.clear(); cache.bytes = 0; cache.state.key.clear();
+            }
+        } else if (call) {
+            ingestSignal(call, data.signal);
+        } else if (cache.state.state != CallSnapshot::State::Terminal) {
+            if (data.signal.empty() || cache.signals.size() == 16 || cache.bytes + data.signal.size() > 64 * 1024)
+                cache.incomplete = true;
+            else { cache.bytes += data.signal.size(); cache.signals.push_back(data.signal); }
+        }
+        return;
+    }
+
+    auto call = find(RtcKind::Group, id);
+    if (!call) return;
+    if (update.kind == in::UpdateKind::GroupCall) {
+        if (!data.group.active) closeOnRoute(call, {}, true);
+        else if (call->owns_remote_ && data.group.need_rejoin)
+            closeOnRoute(call, "TDLib requires explicit rejoin");
+        else if (call->owns_remote_ && call->joined_seen_ && !data.group.joined)
+            closeOnRoute(call, {}, true);
+        else if (data.group.joined) call->joined_seen_ = true;
+    } else if (update.kind == in::UpdateKind::GroupParticipant) {
+        if (call->closing_) return;
+        const auto &participant = data.participant;
+        if (!participant.owner.id) return;
+        if (participant.self && call->engine_ && call->owns_remote_) {
+            call->engine_->setMuted(participant.muted);
+            change(call, [&](auto &s) { s.muted = participant.muted; });
+        }
+        const Participation::ParticipantKey key{participant.owner.kind, participant.owner.id};
+        if (!participant.present || participant.self) call->participants_.erase(key);
+        else if (call->participants_.size() < 128 || call->participants_.contains(key))
+            call->participants_[key] = participant;
+        else {
+            closeOnRoute(call, "group participant capacity reached");
+            return;
+        }
+        if (call->engine_ && call->owns_remote_) rebuildGroup(call);
+    }
+}
+
+void RtcController::rebuildGroup(const Call &call)
+{
+    std::map<std::uint32_t, unsigned> used_sources;
+    std::map<std::string, unsigned> used_endpoints;
+    std::vector<Participant> present;
+    for (const auto &[id, p] : call->participants_) {
+        present.push_back(p);
+        if (p.audio) ++used_sources[p.audio];
+        if (!p.camera_endpoint.empty()) ++used_endpoints[p.camera_endpoint];
+        std::set<std::uint32_t> participant_sources;
+        for (const auto &source_group : p.camera_groups)
+            for (auto source : source_group.sources) participant_sources.insert(source);
+        for (auto source : participant_sources) ++used_sources[source];
+    }
+    std::vector<RtcRemoteTrack> next;
+    auto old = call->remoteTracks();
+    try {
+        for (const auto &p : present) {
+            if (!p.audio || used_sources[p.audio] != 1 || p.video_paused || p.camera_endpoint.empty() ||
+                used_endpoints[p.camera_endpoint] != 1 || p.camera_groups.empty()) continue;
+            const auto valid = std::all_of(p.camera_groups.begin(), p.camera_groups.end(), [&](const auto &group) {
+                return std::all_of(group.sources.begin(), group.sources.end(), [&](auto s) {
+                    return s && used_sources[s] == 1;
+                });
+            });
+            if (!valid) continue;
+            auto current = std::find_if(old.begin(), old.end(), [&](const auto &candidate) {
+                const auto &before = candidate.participant;
+                return before.owner == p.owner && before.audio == p.audio && before.camera_endpoint == p.camera_endpoint &&
+                       before.camera_groups == p.camera_groups;
+            });
+            if (current != old.end()) {
+                next.push_back(std::move(*current));
+                old.erase(current);
+            } else {
+                next.push_back({p, call->media->add(Format::video(640, 360, 30), Direction::Sink)});
+            }
+        }
+        for (auto &retired : old) call->media->retire(retired.track);
+        {
+            std::lock_guard lock(call->mutex_);
+            call->remote_tracks_ = std::move(next);
+        }
+        for (auto &participant : present)
+            if (used_sources[participant.audio] != 1) participant.audio = 0;
+        call->engine_->participants(std::move(present));
+        applySubscriptions(call);
+        wake_();
+    } catch (...) { closeOnRoute(call, "group track reconciliation failed"); }
+}
+
+bool RtcController::subscription(const Call &call, const std::shared_ptr<Track> &track,
+                                 std::optional<VideoSubscription::Quality> quality)
+{
+    return post(call, [self = shared_from_this(), call, track, quality] {
+        if (call->closing_ || !call->engine_) return;
+        {
+            std::lock_guard lock(call->mutex_);
+            auto &tracks = call->remote_tracks_;
+            auto it = std::find_if(tracks.begin(), tracks.end(), [&](const auto &entry) { return entry.track == track; });
+            if (it == tracks.end()) return;
+            if (it->desired == quality) return;
+            it->desired = quality;
+        }
+        try { self->applySubscriptions(call); }
+        catch (...) { self->closeOnRoute(call, "group subscription failed"); }
+    });
+}
+
+void RtcController::applySubscriptions(const Call &call)
+{
+    std::vector<VideoSubscription> wanted;
+    const auto revision = ++call->subscription_revision_;
+    {
+        std::lock_guard lock(call->mutex_);
+        for (auto &track : call->remote_tracks_) {
+            track.subscription_pending = true;
+            if (track.desired) wanted.push_back({track.participant, *track.desired, track.track});
+        }
+    }
+    call->engine_->subscribe(std::move(wanted), [owner = weak_from_this(), target = std::weak_ptr(call), revision] {
+        auto controller = owner.lock();
+        auto session = target.lock();
+        if (!controller || !session || !session->accepts_engine_events_) return;
+        if (!controller->post(session, [controller, session, revision] {
+            if (session->closing_ || session->subscription_revision_ != revision) return;
+            {
+                std::lock_guard lock(session->mutex_);
+                for (auto &track : session->remote_tracks_) {
+                    if (track.applied != track.desired)
+                        track.observation_start = track.track->observedFrames();
+                    track.applied = track.desired;
+                    track.applied_revision = revision;
+                    track.subscription_pending = false;
+                }
+            }
+            controller->wake_();
+        })) if (auto route = controller->route_.lock()) route->close(in::LocalState::Overflow);
+    });
+    wake_();
+}
+
+void RtcController::stopEngine(const Call &call)
+{
+    call->accepts_engine_events_ = false;
+    call->outgoing_signals_.clear();
+    call->outgoing_signal_bytes_ = 0;
+    call->media->stop();
+    if (!call->engine_) {
+        change(call, [](auto &s) { s.engine_stopped = true; });
+        return;
+    }
+    call->stopping_engine_ = std::shared_ptr<RtcEngine>(std::move(call->engine_));
+    // The full engine may block while joining upstream workers. The actor
+    // remains free to correlate signaling completions during that time.
+    try {
+        std::thread([call, wake = wake_] {
+            try {
+                call->stopping_engine_->stop();
+                call->stopping_engine_.reset();
+                std::lock_guard lock(call->mutex_);
+                call->status_.engine_stopped = true;
+                ++call->status_.serial;
+            } catch (...) {
+                std::lock_guard lock(call->mutex_);
+                call->status_.error = "RTC engine failed to stop";
+                ++call->status_.serial;
+            }
+            wake();
+        }).detach();
+    } catch (...) {
+        change(call, [](auto &s) { s.error = "RTC teardown worker unavailable"; });
+    }
+}
+
+void RtcController::closeOnRoute(const Call &call, std::string error, bool remote_terminal)
+{
+    if (call->settled_) return;
+    if (remote_terminal) call->known_terminal_ = true;
+    if (!call->closing_) {
+        call->closing_ = true;
+        change(call, [&](auto &s) {
+            s.phase = Phase::Closing;
+            if (call->opening_ && s.remote == RemoteEnd::None) s.remote = RemoteEnd::Pending;
+            if (!error.empty()) s.error = std::move(error);
+        });
+        stopEngine(call);
+    } else if (!error.empty()) change(call, [&](auto &s) { s.error = std::move(error); });
+    if (!call->opening_) sendClose(call);
+}
+
+void RtcController::sendClose(const Call &call)
+{
+    if (call->settled_ || call->sent_close_) return;
+    const auto state = call->status();
+    const auto finish = [this](const Call &target, RemoteEnd remote) {
+        target->settled_ = true;
+        change(target, [remote](auto &s) {
+            s.remote = remote;
+            s.phase = s.error.empty() ? Phase::Closed : Phase::Failed;
+        });
+        if (auto route = route_.lock()) route->revoke(target->scope_);
+    };
+    if (call->external_leaving_ && !call->known_terminal_) {
+        change(call, [](auto &s) { s.remote = RemoteEnd::Pending; });
+        return;
+    }
+    const bool attached_close = call->options.entry == Entry::Attach && state.error.empty() &&
+                                state.signaling_confirmed;
+    if (call->known_terminal_ || ((!call->owns_remote_ && !attached_close) || !state.id)) {
+        finish(call, call->known_terminal_ ? RemoteEnd::Confirmed : state.remote);
+        return;
+    }
+    call->sent_close_ = true;
+    change(call, [](auto &s) { s.remote = RemoteEnd::Pending; s.close_reply = CloseReply::Pending; });
+    RtcRequest request{state.kind == RtcKind::Private ? Op::Discard : Op::Leave};
+    request.call_id = state.id;
+    request.video = call->options.video;
+    request.disconnected = !state.error.empty();
+    if (call->first_connected_ != Clock::time_point{})
+        request.duration = int(std::min<std::int64_t>(INT32_MAX,
+            std::chrono::duration_cast<std::chrono::seconds>(Clock::now()-call->first_connected_).count()));
+    auto waiter = send(call, request, 1024, [this, finish](const Call &target, auto outcome, const auto &reply) {
+        const bool ok = outcome == in::Outcome::Completed && reply.kind == in::ReplyKind::Ok;
+        change(target, [&](auto &s) {
+            s.close_reply = ok ? CloseReply::Ok :
+                outcome == in::Outcome::Completed && reply.kind == in::ReplyKind::Error
+                    ? CloseReply::Error : CloseReply::Unknown;
+        });
+        finish(target, target->known_terminal_ || ok ? RemoteEnd::Confirmed : RemoteEnd::Uncertain);
+    });
+    if (!waiter) {
+        change(call, [](auto &s) { s.close_reply = CloseReply::Unknown; });
+        finish(call, RemoteEnd::Uncertain);
+        return;
+    }
+    if (auto route = route_.lock()) {
+        if (route->postAt(call->scope_, Clock::now() + engines_.control_timeout,
+                          [this, weak = std::weak_ptr(call), waiter] {
+            auto target = weak.lock();
+            if (target && waiter->outcome() == in::Outcome::Pending)
+                change(target, [](auto &s) { s.remote = RemoteEnd::Uncertain; s.close_reply = CloseReply::Unknown; });
+        })) return;
+    }
+    change(call, [](auto &s) { s.remote = RemoteEnd::Uncertain; s.close_reply = CloseReply::Unknown; });
+}
+
+void RtcController::shutdown()
+{
+    for (auto &call : calls_) {
+        if (call->settled_) continue;
+        if (!call->closing_) stopEngine(call);
+        call->closing_ = call->settled_ = true;
+        change(call, [](auto &s) {
+            s.phase = Phase::Closed;
+            s.remote = RemoteEnd::Uncertain;
+            if (s.close_reply == CloseReply::Pending) s.close_reply = CloseReply::Unknown;
+        });
+    }
+    known_.clear();
+}
+
+const char *phaseName(Phase phase)
+{
+    switch (phase) {
+    case Phase::Pending: return "pending";
+    case Phase::Starting: return "starting";
+    case Phase::Active: return "active";
+    case Phase::Closing: return "closing";
+    case Phase::Closed: return "closed";
+    case Phase::Failed: return "failed";
+    }
+    return "failed";
+}
+const char *connectionName(Connection connection)
+{
+    switch (connection) {
+    case Connection::Connecting: return "connecting";
+    case Connection::Connected: return "connected";
+    case Connection::Reconnecting: return "reconnecting";
+    case Connection::Failed: return "failed";
+    }
+    return "failed";
+}
+const char *closeReplyName(CloseReply reply)
+{
+    switch (reply) {
+    case CloseReply::None: return "none";
+    case CloseReply::Pending: return "pending";
+    case CloseReply::Ok: return "ok";
+    case CloseReply::Error: return "error";
+    case CloseReply::Unknown: return "unknown";
+    }
+    return "unknown";
+}
+
+const char *remoteEndName(RemoteEnd remote)
+{
+    switch (remote) {
+    case RemoteEnd::None: return "none";
+    case RemoteEnd::Pending: return "pending";
+    case RemoteEnd::Confirmed: return "confirmed";
+    case RemoteEnd::Uncertain: return "uncertain";
+    }
+    return "uncertain";
+}
+} // namespace tdlua::media

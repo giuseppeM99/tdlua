@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <map>
 #include <stdexcept>
 #include <thread>
 #include <signal.h>
@@ -114,7 +115,8 @@ bool Endpoint::acquire(const std::shared_ptr<Budget> &budget)
     if (state_ != State::Idle) return false;
     frames_.reserve(options.capacity);
     budget_ = std::make_shared<Budget>(
-        (options.capacity + 3) * (options.format.unit + sizeof(Frame)), budget);
+        (options.capacity + 3) * ((options.dynamic_video ? Format::video(4096, 2160, 30).unit
+                                                        : options.format.unit) + sizeof(Frame)), budget);
     state_ = State::Active;
     demand_since_ = origin_ = Clock::now();
     return true;
@@ -180,6 +182,8 @@ void Endpoint::noteIngressLoss(std::size_t bytes) noexcept
 
 void Endpoint::settleIngressLoss()
 {
+    if (format_mismatch_.exchange(false)) fail("incompatible_video_format");
+    if (attachment_failed_.exchange(false)) fail("attachment_contention");
     if (failed_ingress_.exchange(false)) fail("overflow");
 }
 
@@ -194,7 +198,8 @@ FramePtr Endpoint::reserve(std::size_t bytes, bool realtime)
             if (options.direction == Direction::Sink) noteIngressLoss(bytes);
             return {};
         }
-        if (state_ != State::Active || failed_ingress_ || bytes > options.format.unit) return {};
+        if (state_ != State::Active || failed_ingress_ || format_mismatch_ || attachment_failed_ ||
+            bytes > (options.dynamic_video ? Format::video(4096, 2160, 30).unit : options.format.unit)) return {};
         budget = budget_;
     }
     auto frame = allocate(budget, bytes);
@@ -202,6 +207,21 @@ FramePtr Endpoint::reserve(std::size_t bytes, bool realtime)
         (realtime || options.policy != Policy::Sequential)) {
         noteIngressLoss(bytes);
         if (!realtime) settleIngressLoss();
+    }
+    return frame;
+}
+
+FramePtr Endpoint::reserveVideo(const Format &format, unsigned rotation)
+{
+    if (!options.dynamic_video && (format.width != options.format.width ||
+        format.height != options.format.height || rotation != 0)) {
+        format_mismatch_ = true;
+        return {};
+    }
+    auto frame = reserve(format.unit, true);
+    if (frame) {
+        frame->video_format = format;
+        frame->rotation = rotation;
     }
     return frame;
 }
@@ -215,8 +235,10 @@ bool Endpoint::push(FramePtr frame, bool realtime)
         if (frame && options.direction == Direction::Sink) noteIngressLoss(frame->bytes);
         return false;
     }
-    if (!frame || state_ != State::Active || failed_ingress_ || frame->credit != budget_ ||
-        frame->bytes > frame->data.size() || !options.format.accepts(frame->bytes)) return false;
+    if (!frame || state_ != State::Active || failed_ingress_ || attachment_failed_ || frame->credit != budget_ ||
+        frame->bytes > frame->data.size() ||
+        !(options.dynamic_video && frame->video_format ? *frame->video_format
+                                                      : options.format).accepts(frame->bytes)) return false;
     if (!frame->sequence) {
         frame->sequence = ++sequence_;
         if (frame->timestamp == Clock::time_point{})
@@ -261,6 +283,16 @@ FramePtr Endpoint::pull(bool realtime)
 }
 
 void Endpoint::underrun() noexcept { ++underruns_; }
+
+void Endpoint::noteAttachmentContention(std::uint32_t count) noexcept
+{
+    if (!count) return;
+    lost_lock_.fetch_add(count);
+    if (options.direction == Direction::Sink) {
+        rejected_.fetch_add(count);
+        if (options.policy != Policy::Live) attachment_failed_ = true;
+    }
+}
 
 bool Endpoint::deliverableLocked(Clock::time_point now) const
 {
@@ -353,22 +385,45 @@ bool Track::attach(const std::shared_ptr<Endpoint> &next, const std::shared_ptr<
         std::lock_guard lock(mutex_);
         if (closed_) return false;
         if (next) {
-            if (next->options.direction != direction || !(next->options.format == format)) return false;
+            if (next->options.direction != direction || (next->options.format != format &&
+                !(direction == Direction::Sink && format.kind == Kind::Video &&
+                  next->options.format.kind == Kind::Video))) return false;
             if (!budget_) budget_ = std::make_shared<Budget>(32 * 1024 * 1024, budget, wake_);
             if (!next->acquire(budget_)) return false;
         }
+        const auto token = missed_.load() & 0xffffffff00000000ULL;
+        const auto previous = missed_.exchange(token + (1ULL << 32));
         retired = std::move(endpoint_);
+        if (retired) retired->noteAttachmentContention(std::uint32_t(previous));
         endpoint_ = next;
     }
-    if (retired) retired->close();
+    if (retired) {
+        retired->settleIngressLoss();
+        retired->close();
+    }
     return true;
 }
 
 std::shared_ptr<Endpoint> Track::endpoint() const { std::lock_guard lock(mutex_); return endpoint_; }
-std::shared_ptr<Endpoint> Track::tryEndpoint() const
+Track::Access Track::tryEndpoint() const
 {
+    auto observed = missed_.load();
     std::unique_lock lock(mutex_, std::try_to_lock);
-    return lock ? endpoint_ : nullptr;
+    if (lock) return {endpoint_ ? Access::Status::Attached : Access::Status::Absent, endpoint_};
+    ++attachment_contention_;
+    const auto token = observed >> 32;
+    while ((observed >> 32) == token && std::uint32_t(observed) != UINT32_MAX &&
+           !missed_.compare_exchange_weak(observed, observed + 1)) {}
+    return {Access::Status::Contended, {}};
+}
+
+void Track::settleContention()
+{
+    if (!std::uint32_t(missed_.load())) return;
+    std::lock_guard lock(mutex_);
+    const auto token = missed_.load() & 0xffffffff00000000ULL;
+    const auto count = std::uint32_t(missed_.exchange(token));
+    if (endpoint_) endpoint_->noteAttachmentContention(count);
 }
 
 void Track::close()
@@ -378,9 +433,31 @@ void Track::close()
         std::lock_guard lock(mutex_);
         closed_ = true;
         if (budget_) budget_->watchRelease();
+        const auto token = missed_.load() & 0xffffffff00000000ULL;
+        const auto previous = missed_.exchange(token + (1ULL << 32));
         retired = std::move(endpoint_);
+        if (retired) retired->noteAttachmentContention(std::uint32_t(previous));
     }
-    if (retired) retired->close();
+    if (retired) {
+        retired->settleIngressLoss();
+        retired->close();
+    }
+}
+
+void Track::observeVideoFormat(const Format &format, unsigned rotation) noexcept
+{
+    const std::uint64_t packed = std::uint64_t(format.width) << 32 |
+        std::uint64_t(format.height) << 16 | rotation;
+    ++observed_frames_;
+    if (observed_video_.exchange(packed) != packed && wake_) wake_();
+}
+
+std::pair<Format, unsigned> Track::observedFormat() const
+{
+    const auto packed = observed_video_.load();
+    if (!packed) return {format, 0};
+    return {Format::video(unsigned(packed >> 32), unsigned((packed >> 16) & 0xffff), format.fps),
+            unsigned(packed & 0xffff)};
 }
 
 void Track::retainAdapter()
@@ -423,7 +500,8 @@ Pair Session::add(Format format)
 std::shared_ptr<Track> Session::add(Format format, Direction direction)
 {
     std::lock_guard lock(mutex_);
-    if (stop_ || started_ || tracks_.size() == 8 || driver_ != Driver::Engine)
+    std::erase_if(retired_, [](const auto &track) { return track->drained(); });
+    if (stop_ || tracks_.size() + retired_.size() >= 128 || driver_ != Driver::Engine)
         throw std::runtime_error("media: cannot add engine track");
     auto track = std::make_shared<Track>(format, direction, wake_);
     Pair pair;
@@ -433,6 +511,23 @@ std::shared_ptr<Track> Session::add(Format format, Direction direction)
     return track;
 }
 std::vector<Pair> Session::tracks() const { std::lock_guard lock(mutex_); return tracks_; }
+
+bool Session::retire(const std::shared_ptr<Track> &track)
+{
+    if (!track || driver_ != Driver::Engine) return false;
+    {
+        std::lock_guard lock(mutex_);
+        const auto item = std::find_if(tracks_.begin(), tracks_.end(), [&](const Pair &pair) {
+            return pair.tx == track || pair.rx == track;
+        });
+        if (item == tracks_.end()) return false;
+        retired_.push_back(track);
+        track->close();
+        tracks_.erase(item);
+    }
+    if (wake_) wake_();
+    return true;
+}
 
 bool Session::start()
 {
@@ -475,7 +570,8 @@ bool Session::drained() const
 {
     if (!drained_) return false;
     std::lock_guard lock(mutex_);
-    return std::all_of(tracks_.begin(), tracks_.end(), [](const Pair &track) {
+    return std::all_of(retired_.begin(), retired_.end(), [](const auto &track) { return track->drained(); }) &&
+        std::all_of(tracks_.begin(), tracks_.end(), [](const Pair &track) {
         return (!track.tx || track.tx->drained()) && (!track.rx || track.rx->drained());
     });
 }
@@ -491,17 +587,26 @@ void Session::run()
         std::uint64_t tick = 0;
         FramePtr pending;
         std::shared_ptr<Endpoint> source, sink;
+        std::shared_ptr<Track> track;
     };
-    const auto pairs = tracks();
-    std::vector<Lane> lanes(pairs.size());
+    std::map<const Track *, Lane> lanes;
     const auto origin = Clock::now();
     auto turn = origin;
     while (!stop_) {
         const auto now = Clock::now();
         bool wake = false;
-        for (std::size_t i = 0; i < pairs.size(); ++i) {
-            const auto &pair = pairs[i];
-            auto &lane = lanes[i];
+        const auto pairs = tracks();
+        auto laneKey = [](const Pair &pair) { return pair.tx ? pair.tx.get() : pair.rx.get(); };
+        std::erase_if(lanes, [&](const auto &entry) {
+            return std::none_of(pairs.begin(), pairs.end(), [&](const Pair &pair) {
+                return laneKey(pair) == entry.first;
+            });
+        });
+        for (const auto &pair : pairs) {
+            auto &lane = lanes[laneKey(pair)];
+            if (pair.tx) pair.tx->settleContention();
+            if (pair.rx) pair.rx->settleContention();
+            lane.track = pair.tx ? pair.tx : pair.rx;
             auto tx = pair.tx ? pair.tx->endpoint() : nullptr;
             auto rx = pair.rx ? pair.rx->endpoint() : nullptr;
             if (tx != lane.source || rx != lane.sink) {
@@ -530,6 +635,8 @@ void Session::run()
                 if (copy) {
                     copy->bytes = lane.pending->bytes;
                     copy->timestamp = lane.pending->timestamp;
+                    copy->video_format = lane.pending->video_format;
+                    copy->rotation = lane.pending->rotation;
                     copy->sequence = lane.pending->sequence;
                     std::copy_n(lane.pending->data.begin(), copy->bytes, copy->data.begin());
                     if (rx->push(copy)) lane.pending.reset();

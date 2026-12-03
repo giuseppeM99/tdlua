@@ -5,6 +5,10 @@
 #include <limits>
 #include <td/telegram/td_json_client.h>
 
+#ifdef TDLUA_MEDIA_ENABLED
+#include "rtc.h"
+#endif
+
 namespace {
 using json = nlohmann::json;
 namespace in = tdlua::internal;
@@ -110,8 +114,30 @@ class JsonSource final : public tdlua::receiver::Source<json>,
             if (id == field->end() || !id->is_number_integer()) return false;
             if (id->is_number_unsigned() && id->get<std::uint64_t>() > INT32_MAX) return false;
             update.local_id = id->get<std::int64_t>();
+#ifdef TDLUA_MEDIA_ENABLED
+            namespace rtc = tdlua::media::json_rtc;
+            auto projected = std::make_shared<tdlua::media::RtcUpdate>();
+            if (update.kind == in::UpdateKind::Call) projected->call = rtc::call(*field);
+            else projected->group = rtc::group(*field);
+            update.rtc = std::move(projected);
+#endif
             return update.local_id > 0 && update.local_id <= INT32_MAX;
         }
+#ifdef TDLUA_MEDIA_ENABLED
+        if (type == "updateNewCallSignalingData" || type == "updateGroupCallParticipant") {
+            namespace rtc = tdlua::media::json_rtc;
+            const bool signal = type == "updateNewCallSignalingData";
+            update.kind = signal ? in::UpdateKind::CallSignal : in::UpdateKind::GroupParticipant;
+            if (!route.wants(update.kind)) return false;
+            update.local_id = rtc::number(item.value, signal ? "call_id" : "group_call_id");
+            if (update.local_id <= 0 || update.local_id > INT32_MAX) return false;
+            auto projected = std::make_shared<tdlua::media::RtcUpdate>();
+            if (signal) projected->signal = rtc::decode(item.value, "data", tdlua::media::max_signal);
+            else projected->participant = rtc::participant(rtc::field(item.value, "participant"));
+            update.rtc = std::move(projected);
+            return true;
+        }
+#endif
         return false;
     }
 
@@ -145,6 +171,21 @@ class JsonSource final : public tdlua::receiver::Source<json>,
             reply.number = std::stoll(text, &length);
             if (length == text.size()) reply.kind = in::ReplyKind::Integer;
         }
+#ifdef TDLUA_MEDIA_ENABLED
+        else if (type == "ok") reply.kind = in::ReplyKind::Ok;
+        else if (type == "callId") {
+            reply.kind = in::ReplyKind::CallId;
+            reply.number = tdlua::media::json_rtc::number(item.value, "id");
+        } else if (type == "text") {
+            reply.kind = in::ReplyKind::Text;
+            readText(item.value, "text", limit, reply);
+        } else if (type == "groupCall") {
+            auto projected = std::make_shared<tdlua::media::RtcUpdate>();
+            projected->group = tdlua::media::json_rtc::group(item.value);
+            reply.kind = in::ReplyKind::Group;
+            reply.rtc = std::move(projected);
+        }
+#endif
         return reply;
     }
     JsonRuntime::Engine *engine = nullptr;
@@ -427,6 +468,21 @@ std::shared_ptr<in::Waiter> JsonRuntime::sendInternal(
         });
 }
 
+#ifdef TDLUA_MEDIA_ENABLED
+std::shared_ptr<in::Waiter> JsonRuntime::sendRtc(
+    int client, const std::shared_ptr<in::Route> &route, const in::Route::Resource &resource,
+    const tdlua::media::RtcRequest &request, std::size_t limit, in::Route::Continuation continuation)
+{
+    return engine_.sendInternal(*lifecycle_, client, route, resource, in::Lane::Control,
+        {request.charge(), limit}, std::move(continuation), [&](std::uint64_t id) {
+            auto value = tdlua::media::json_rtc::request(request);
+            value["@extra"] = {{"__tdlua_internal_id", std::to_string(id)}};
+            auto data = std::make_shared<const std::string>(value.dump());
+            return [client, data] { td_send(client, data->c_str()); };
+        });
+}
+#endif
+
 json JsonRuntime::execute(const json &request)
 {
     engine_.checkHealthy();
@@ -465,6 +521,12 @@ json JsonRuntime::receive(
         return std::move(item.value);
     }
     return nullptr;
+}
+bool JsonRuntime::scheduleDisposal(std::int32_t client)
+{
+    return engine_.scheduleDisposal(client, [this, client] {
+        send(client, {{"@type", "close"}});
+    });
 }
 bool JsonRuntime::retireReserved(std::int32_t client)
 {

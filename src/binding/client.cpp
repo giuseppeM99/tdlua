@@ -323,12 +323,29 @@ static int tdclient_media(lua_State *L)
     return 2;
 #endif
 }
+template <const char *name>
+static int tdclient_rtc_helper(lua_State *L)
+{
+    const int count = tdclient_media(L);
+    if (count != 1) return count;
+    lua_replace(L, 1);
+    lua_getfield(L, 1, name);
+    lua_insert(L, 1);
+    lua_call(L, lua_gettop(L) - 1, LUA_MULTRET);
+    return lua_gettop(L);
+}
+static constexpr char rtc_call_name[] = "call";
+static constexpr char rtc_accept_name[] = "accept";
+static constexpr char rtc_join_name[] = "join_video_chat";
 static luaL_Reg methods[] = {
     {"receive", tdclient_receive},
     {"poll", tdclient_poll},
     {"loop", tdclient_loop},
     {"readiness", tdclient_readiness},
     {"media", tdclient_media},
+    {"call", tdclient_rtc_helper<rtc_call_name>},
+    {"accept", tdclient_rtc_helper<rtc_accept_name>},
+    {"join_video_chat", tdclient_rtc_helper<rtc_join_name>},
     {"send", tdclient_send},
     {"execute", tdclient_execute},
     {"_execute", tdclient_rawexecute},
@@ -414,6 +431,12 @@ TDLUA_MODULE_API int luaopen_tdlua(lua_State *L)
     lua_setfield(L, -2, "api_version");
     lua_pushstring(L, TDLUA_TDLIB_VERSION);
     lua_setfield(L, -2, "tdlib_version");
+#ifdef TDLUA_JSON_BACKEND
+    lua_pushliteral(L, "json");
+#else
+    lua_pushliteral(L, "native");
+#endif
+    lua_setfield(L, -2, "backend");
     // Capabilities describe the binding, not an adapter or a backend. The
     // bridge uses this table to choose its completion path without probing a
     // handle, which on an older binding would fall through managedIndex.
@@ -427,7 +450,15 @@ TDLUA_MODULE_API int luaopen_tdlua(lua_State *L)
     lua_pushboolean(L, 0);
 #endif
     lua_setfield(L, -2, "available");
-    for (const char *feature : {"private", "group_rtc", "e2e", "presentation", "broadcast"}) {
+    for (const char *feature : {"private", "group_rtc"}) {
+#ifdef TDLUA_MEDIA_ENABLED
+        lua_pushboolean(L, 1);
+#else
+        lua_pushboolean(L, 0);
+#endif
+        lua_setfield(L, -2, feature);
+    }
+    for (const char *feature : {"e2e", "presentation", "broadcast"}) {
         lua_pushboolean(L, 0);
         lua_setfield(L, -2, feature);
     }

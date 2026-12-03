@@ -12,6 +12,12 @@ class JsonRuntime {
     using Box = Engine::Box;
     static JsonRuntime &instance();
     std::uint64_t attachVm();
+#ifdef TDLUA_MEDIA_ENABLED
+    std::shared_ptr<tdlua::internal::Waiter> sendRtc(
+        int client, const std::shared_ptr<tdlua::internal::Route> &route,
+        const tdlua::internal::Route::Resource &resource, const tdlua::media::RtcRequest &request,
+        std::size_t limit, tdlua::internal::Route::Continuation continuation);
+#endif
     std::shared_ptr<tdlua::internal::Waiter> sendInternal(
         int client, const std::shared_ptr<tdlua::internal::Route> &route,
         const tdlua::internal::Route::Resource &resource, tdlua::internal::Lane lane,
@@ -25,6 +31,7 @@ class JsonRuntime {
     nlohmann::json receive(
         std::int32_t client, double timeout,
         std::shared_ptr<tdlua::receiver::GenericTicket> *ticket = nullptr);
+    bool scheduleDisposal(std::int32_t client);
     bool retireReserved(std::int32_t client);
     void rejectShutdown(std::int32_t client);
     bool shutdownPending(std::int32_t client) const { return lifecycle_->shutdownPending(client); }

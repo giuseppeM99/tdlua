@@ -9,9 +9,14 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 namespace tdlua::media {
+#ifdef TDLUA_TESTING
+bool rtcControlledSmoke();
+#endif
+
 namespace {
 constexpr char ContextName[] = "tdlua.media.context";
 constexpr char SessionName[] = "tdlua.media.session";
@@ -123,7 +128,7 @@ Format format(lua_State *L, int table, Kind kind)
 
 void pushFormat(lua_State *L, const Format &fmt)
 {
-    lua_createtable(L, 0, 9);
+    lua_createtable(L, 0, 11);
     integer(L, "unit_bytes", fmt.unit);
     if (fmt.kind == Kind::Audio) {
         text(L, "sample_format", "s16");
@@ -237,10 +242,12 @@ private:
     std::weak_ptr<SchedulerCore> core;
 };
 
+struct LocalTrack;
 struct EndpointView {
     explicit EndpointView(std::shared_ptr<Endpoint> endpoint) : endpoint(std::move(endpoint)) {}
     const std::shared_ptr<Endpoint> endpoint;
     std::weak_ptr<BoundSession> owner;
+    std::weak_ptr<LocalTrack> track;
     OwnerRef state_handler, error_handler, eof_handler, stats_handler;
     std::string seen_state;
     bool seen_error = false, seen_eof = false;
@@ -254,12 +261,28 @@ struct LocalTrack {
     std::weak_ptr<BoundSession> owner;
     std::shared_ptr<OwnerRef> callback;
     std::shared_ptr<EndpointView> current;
-    OwnerRef state_handler, error_handler, format_handler;
+    OwnerRef state_handler, error_handler, format_handler, stats_handler;
+    std::uint64_t seen_stats = UINT64_MAX;
+    Clock::time_point next_stats{};
     std::string seen_state;
-    bool seen_error = false, seen_format = false;
+    bool seen_error = false;
+    std::optional<std::pair<Format, unsigned>> seen_format;
+    std::optional<RtcRemoteTrack> remote;
+    std::uint64_t id = 0;
+    bool retired = false, announced = false;
+    std::uint64_t remove_registration = 0;
 };
 
 }
+
+struct LossCounts {
+    std::uint64_t drops = 0, underruns = 0, contention = 0, discontinuities = 0;
+    std::uint64_t total() const { return drops + underruns + contention + discontinuities; }
+    void add(const LossCounts &more) {
+        drops += more.drops; underruns += more.underruns;
+        contention += more.contention; discontinuities += more.discontinuities;
+    }
+};
 
 struct BoundSession {
     const std::shared_ptr<Session> session;
@@ -269,11 +292,20 @@ struct BoundSession {
     std::atomic<bool> closing{false};
     bool started = false;
     bool closed() const { return closing || session->stopping(); }
-    bool drained() const { return session->drained() && running == 0; }
+    bool drained() const { return (rtc ? rtc->drained() : session->drained()) && running == 0; }
     unsigned running = 0;
-    OwnerRef state_handler, added_handler, removed_handler;
-    std::string seen_state;
+    OwnerRef state_handler, added_handler, removed_handler, error_handler, stats_handler;
+    std::string seen_state, seen_error;
+    LossCounts retired_losses;
+    std::uint64_t seen_stats = UINT64_MAX;
+    Clock::time_point next_stats{};
     std::size_t added = 0, removed = 0;
+    std::shared_ptr<Participation> rtc;
+    std::vector<std::shared_ptr<LocalTrack>> retired_tracks;
+    std::uint64_t last_track = 0, seen_status = UINT64_MAX, remove_registration = 0;
+    ManagedStatePtr readiness;
+    bool readiness_pinned = false;
+    bool topology_overflow = false;
     ~BoundSession() { session->stop(); }
 };
 
@@ -282,6 +314,7 @@ struct Task {
     std::shared_ptr<Endpoint> endpoint;
     std::shared_ptr<BoundSession> session;
     ManagedStatePtr state;
+    FramePtr reserved;
 };
 }
 
@@ -297,7 +330,7 @@ public:
     ~LuaMedia() { shutdown(); }
     std::shared_ptr<BoundSession> create(Session::Driver driver)
     {
-        if (closed || !route || sessions.size() == 4)
+        if (closed || closing_client || !route || sessions.size() == 4)
             throw std::runtime_error("media: client closed or session limit");
         auto session = std::make_shared<Session>(budget, [signal = wake] { signal->publishRunnable(); },
                                                  driver);
@@ -315,6 +348,9 @@ public:
     void launch(const std::shared_ptr<BoundSession> &session,
                 const std::shared_ptr<LocalTrack> &track, const std::shared_ptr<Endpoint> &ep);
     void notify(const std::shared_ptr<BoundSession> &session);
+    void notifyRtc(const std::shared_ptr<BoundSession> &session);
+    void syncTopology(const std::shared_ptr<BoundSession> &session);
+    void settleReady(const std::shared_ptr<BoundSession> &session);
     void notifyEndpoints();
     void notifyTrack(const std::shared_ptr<BoundSession> &session, const std::shared_ptr<LocalTrack> &track);
     bool notice(const std::shared_ptr<BoundSession> &session, const OwnerRef &slot,
@@ -326,10 +362,11 @@ public:
     const std::shared_ptr<Budget> budget = clientBudget();
     const std::shared_ptr<NativeClient> native = std::make_shared<NativeClient>();
     std::shared_ptr<internal::Route> route;
+    std::shared_ptr<RtcController> rtc;
     std::vector<std::shared_ptr<BoundSession>> sessions;
     std::vector<Task> tasks;
     std::vector<std::weak_ptr<EndpointView>> endpoints;
-    bool closed = false, preparing = false;
+    bool closed = false, preparing = false, closing_client = false;
 };
 
 namespace {
@@ -360,9 +397,11 @@ void beginTask(lua_State *L, SchedulerCore &core, const OwnerRef &reference,
     pending = std::move(task);
 }
 
-void pushInfo(lua_State *L, const Frame &frame, const Format &fmt)
+void pushInfo(lua_State *L, const Frame &frame, const Format &configured)
 {
-    lua_createtable(L, 0, 6);
+    const auto &fmt = frame.video_format ? *frame.video_format : configured;
+    lua_createtable(L, 0, 7);
+    if (frame.video_format) integer(L, "rotation", frame.rotation);
     integer(L, "bytes", frame.bytes);
     integer(L, "frames", fmt.kind == Kind::Audio ? frame.bytes / 2 : 1);
     integer(L, "sequence", frame.sequence);
@@ -382,7 +421,14 @@ void LuaMedia::launch(const std::shared_ptr<BoundSession> &session,
     auto callback = track->callback;
     if (!scheduler || !callback || !callback->valid() || tasks.size() == tasks.capacity() ||
         !ep->beginCallback(Clock::now())) return;
-    FramePtr input;
+    FramePtr input, reserved;
+    if (ep->options.direction == Direction::Source && ep->options.policy == Policy::Sequential) {
+        reserved = ep->reserve(ep->options.format.unit);
+        if (!reserved) {
+            ep->finishCallback(true, Clock::now());
+            return;
+        }
+    }
     if (ep->options.direction == Direction::Sink) {
         input = ep->pull();
         if (!input) {
@@ -419,7 +465,7 @@ void LuaMedia::launch(const std::shared_ptr<BoundSession> &session,
                       args.task, true);
             lua_pop(L, info ? 2 : 1);
         }, &args);
-        tasks.push_back({ep, session, args.task});
+        tasks.push_back({ep, session, args.task, std::move(reserved)});
         ++session->running;
     } catch (...) {
         ep->finishCallback(false, Clock::now());
@@ -456,7 +502,7 @@ void LuaMedia::finish() noexcept
                         std::size_t length = 0;
                         const char *value = lua_tolstring(lua, top + 1, &length);
                         require(ep.options.format.accepts(length), "media: invalid callback payload");
-                        auto frame = ep.reserve(length);
+                        auto frame = task.reserved ? std::move(task.reserved) : ep.reserve(length);
                         if (!frame) {
                             ep.fail("buffer_budget");
                         } else {
@@ -509,7 +555,7 @@ bool LuaMedia::notice(const std::shared_ptr<BoundSession> &session, const OwnerR
         beginTask(L, args.scheduler, args.slot, lua_gettop(L), 0, args.task, true);
         lua_pop(L, 1);
     }, &data);
-    tasks.push_back({{}, session, data.task});
+    tasks.push_back({{}, session, data.task, {}});
     ++session->running;
     return true;
 }
@@ -541,17 +587,61 @@ void errorValue(lua_State *L, const std::string &message)
 }
 }
 
+namespace {
+LossCounts trackLosses(const LocalTrack &track)
+{
+    if (!track.current) return {0, 0, track.track->attachmentContention(), 0};
+    const auto stats = track.current->endpoint->stats();
+    return {stats.drops, stats.underruns, stats.contention, stats.discontinuities};
+}
+
+LossCounts sessionLosses(const BoundSession &session)
+{
+    auto totals = session.retired_losses;
+    for (const auto &track : session.tracks) totals.add(trackLosses(*track));
+    return totals;
+}
+
+void pushLosses(lua_State *L, const LossCounts &loss)
+{
+    lua_createtable(L, 0, 4);
+    integer(L, "drops", loss.drops);
+    integer(L, "underruns", loss.underruns);
+    integer(L, "contention", loss.contention);
+    integer(L, "discontinuities", loss.discontinuities);
+}
+
+void updateStatsInterest(const std::shared_ptr<LocalTrack> &track)
+{
+    if (!track->current) return;
+    auto session = track->owner.lock();
+    track->current->endpoint->observeStats(track->stats_handler.valid() ||
+        track->current->stats_handler.valid() || (session && session->stats_handler.valid()));
+}
+}
+
 void LuaMedia::notifyTrack(const std::shared_ptr<BoundSession> &session,
                            const std::shared_ptr<LocalTrack> &track)
 {
     auto ep = track->track->endpoint();
-    const auto *state = session->closed() ? "closed" : ep ? stateName(ep->state()) : "idle";
+    const auto *state = (session->closed() || track->retired) ? "closed" : ep ? stateName(ep->state()) : "idle";
     if (track->state_handler.valid() && track->seen_state != state &&
         notice(session, track->state_handler, [state](lua_State *L) { lua_pushstring(L, state); }))
         track->seen_state = state;
-    if (track->format_handler.valid() && !track->seen_format &&
-        notice(session, track->format_handler, [&](lua_State *L) { pushFormat(L, track->track->format); }))
-        track->seen_format = true;
+    const auto observed = track->track->observedFormat();
+    if (track->format_handler.valid() && track->seen_format != observed &&
+        notice(session, track->format_handler, [&](lua_State *L) {
+            pushFormat(L, observed.first);
+            integer(L, "rotation", observed.second);
+        })) track->seen_format = observed;
+    if (track->stats_handler.valid() && Clock::now() >= track->next_stats) {
+        const auto loss = trackLosses(*track);
+        if (loss.total() != track->seen_stats &&
+            notice(session, track->stats_handler, [&](lua_State *L) { pushLosses(L, loss); })) {
+            track->seen_stats = loss.total();
+            track->next_stats = Clock::now() + std::chrono::milliseconds(100);
+        }
+    }
     if (track->error_handler.valid() && !track->seen_error && ep && ep->state() == State::Failed) {
         const auto message = ep->error();
         if (notice(session, track->error_handler, [&](lua_State *L) { errorValue(L, message); }))
@@ -598,8 +688,118 @@ void LuaMedia::notifyEndpoints()
     }
 }
 
+namespace {
+void pushRtcState(lua_State *L, const BoundSession &session)
+{
+    const auto status = session.rtc->status();
+    lua_createtable(L, 0, 9);
+    text(L, "lifecycle", phaseName(status.phase));
+    text(L, "transport", connectionName(status.transport));
+    text(L, "remote_cleanup", remoteEndName(status.remote));
+    text(L, "close_reply", closeReplyName(status.close_reply));
+    integer(L, "id", status.id);
+    boolean(L, "signaling_confirmed", status.signaling_confirmed);
+    boolean(L, "ready", status.was_ready);
+    boolean(L, "engine_stopped", status.engine_stopped);
+    boolean(L, "muted", status.muted);
+    boolean(L, "topology_overflow", session.topology_overflow);
+    if (!status.error.empty()) {
+        errorValue(L, status.error);
+        lua_setfield(L, -2, "error");
+    }
+}
+}
+
+void LuaMedia::syncTopology(const std::shared_ptr<BoundSession> &session)
+{
+    if (!session->rtc) return;
+    if (session->rtc->media->stopping()) return;
+    const auto remote = session->rtc->remoteTracks();
+    std::erase_if(session->tracks, [&](const auto &handle) {
+        if (!handle->remote) return false;
+        const auto observer = std::find_if(remote.begin(), remote.end(), [&](const auto &entry) {
+            return entry.track == handle->track;
+        });
+        if (observer != remote.end()) { handle->remote = *observer; return false; }
+        handle->retired = true;
+        session->retired_losses.add(trackLosses(*handle));
+        handle->remove_registration = session->remove_registration;
+        handle->callback.reset();
+        if (session->retired_tracks.size() < 128) session->retired_tracks.push_back(handle);
+        else session->topology_overflow = true;
+        return true;
+    });
+    for (const auto &entry : remote) {
+        if (std::none_of(session->tracks.begin(), session->tracks.end(), [&](const auto &handle) {
+                return handle->track == entry.track;
+            })) {
+            auto handle = std::make_shared<LocalTrack>(entry.track, session);
+            handle->id = ++session->last_track;
+            handle->remote = entry;
+            session->tracks.push_back(std::move(handle));
+        }
+    }
+}
+
+void LuaMedia::settleReady(const std::shared_ptr<BoundSession> &session)
+{
+    if (!session->readiness_pinned) return;
+    auto scheduler = core.lock();
+    if (!scheduler) return;
+    const auto state = session->rtc->status();
+    if (!state.was_ready && state.phase != Phase::Closed && state.phase != Phase::Failed &&
+        !(state.phase == Phase::Closing && !state.error.empty())) return;
+    if (state.was_ready) lua_pushboolean(lua, 1);
+    else errorValue(lua, state.error.empty() ? "RTC session closed before readiness" : state.error);
+    scheduler->completeLocal(lua, session->readiness, -1);
+    lua_pop(lua, 1);
+    scheduler->releaseManagedState(session->readiness);
+    session->readiness_pinned = false;
+}
+
+void LuaMedia::notifyRtc(const std::shared_ptr<BoundSession> &session)
+{
+    const auto status = session->rtc->status();
+    if (session->state_handler.valid() && session->seen_status != status.serial &&
+        notice(session, session->state_handler, [&](lua_State *L) { pushRtcState(L, *session); }))
+        session->seen_status = status.serial;
+
+    if (session->error_handler.valid() && !status.error.empty() && session->seen_error != status.error &&
+        notice(session, session->error_handler, [&](lua_State *L) { errorValue(L, status.error); }))
+        session->seen_error = status.error;
+    if (session->stats_handler.valid() && Clock::now() >= session->next_stats) {
+        const auto loss = sessionLosses(*session);
+        if (loss.total() != session->seen_stats &&
+            notice(session, session->stats_handler, [&](lua_State *L) { pushLosses(L, loss); })) {
+            session->seen_stats = loss.total();
+            session->next_stats = Clock::now() + std::chrono::milliseconds(100);
+        }
+    }
+    for (const auto &track : session->tracks) {
+        notifyTrack(session, track);
+        if (!session->closed() && session->added_handler.valid() && !track->announced &&
+            notice(session, session->added_handler, [&](lua_State *L) { push(L, track, TrackName); }))
+            track->announced = true;
+    }
+    for (auto it = session->retired_tracks.begin(); it != session->retired_tracks.end();) {
+        const auto &track = *it;
+        notifyTrack(session, track);
+        if (track->state_handler.valid() && track->seen_state != "closed") { ++it; continue; }
+        if (session->removed_handler.valid() && track->remove_registration == session->remove_registration &&
+            !notice(session, session->removed_handler, [&](lua_State *L) { push(L, track, TrackName); })) {
+            ++it;
+            continue;
+        }
+        it = session->retired_tracks.erase(it);
+    }
+}
+
 void LuaMedia::retire(const std::shared_ptr<BoundSession> &value)
 {
+    if (value->rtc) {
+        if (!rtc->close(value->rtc)) throw std::runtime_error("media: RTC close was not admitted");
+        return;
+    }
     if (value->closing.exchange(true)) return;
     route->revoke(value->generation);
     value->session->stop();
@@ -617,6 +817,40 @@ void LuaMedia::prepare()
         notifyEndpoints();
         for (auto it = sessions.begin(); it != sessions.end();) {
             auto session = *it;
+            if (session->rtc) {
+                syncTopology(session);
+                settleReady(session);
+                const auto state = session->rtc->status();
+                if (session->closed() && !session->closing.exchange(true)) {
+                    for (auto &track : session->tracks) {
+                        track->retired = true;
+                        session->retired_losses.add(trackLosses(*track));
+                        track->remove_registration = session->remove_registration;
+                        track->callback.reset();
+                        session->retired_tracks.push_back(track);
+                    }
+                    session->tracks.clear();
+                }
+                notifyRtc(session);
+                if (session->drained() && session->retired_tracks.empty() &&
+                    (!session->state_handler.valid() || session->seen_status == state.serial) &&
+                    (!session->error_handler.valid() || session->seen_error == state.error)) {
+                    native->remove(session->session);
+                    session->state_handler.reset();
+                    session->added_handler.reset();
+                    session->removed_handler.reset();
+                    session->error_handler.reset();
+                    session->stats_handler.reset();
+                    it = sessions.erase(it);
+                    continue;
+                }
+                if (!session->closed() && state.phase == Phase::Active) {
+                    for (const auto &track : session->tracks)
+                        if (auto endpoint = track->track->endpoint()) launch(session, track, endpoint);
+                }
+                ++it;
+                continue;
+            }
             if (session->closed() && !session->closing) retire(session);
             notify(session);
             for (const auto &track : session->tracks) notifyTrack(session, track);
@@ -625,7 +859,13 @@ void LuaMedia::prepare()
                     session->removed < session->tracks.size()) || (session->added_handler.valid() &&
                     session->added < session->tracks.size());
                 if (notice && tasks.size() < tasks.capacity()) wake->publish();
-                if (session->drained() && !notice) {
+                const bool terminal_state = session->state_handler.valid() &&
+                    session->seen_state != localState(*session);
+                const bool terminal_track = std::any_of(session->tracks.begin(), session->tracks.end(),
+                    [](const auto &track) {
+                        return track->state_handler.valid() && track->seen_state != "closed";
+                    });
+                if (session->drained() && !notice && !terminal_state && !terminal_track) {
                     native->remove(session->session);
                     session->state_handler.reset();
                     session->added_handler.reset();
@@ -658,6 +898,7 @@ void LuaMedia::shutdown() noexcept
 {
     if (closed) return;
     closed = true;
+    if (route) route->close(internal::LocalState::Revoked);
     native->stop();
     if (auto scheduler = core.lock()) {
         for (const auto &task : tasks) {
@@ -669,15 +910,23 @@ void LuaMedia::shutdown() noexcept
     tasks.clear();
     for (const auto &session : sessions) {
         session->closing = true;
+        if (session->readiness_pinned)
+            if (auto scheduler = core.lock()) {
+                scheduler->releaseManagedState(session->readiness);
+                session->readiness_pinned = false;
+            }
         for (const auto &track : session->tracks) {
             track->callback.reset();
             track->state_handler.reset();
             track->error_handler.reset();
             track->format_handler.reset();
+            track->stats_handler.reset();
         }
         session->state_handler.reset();
         session->added_handler.reset();
         session->removed_handler.reset();
+        session->error_handler.reset();
+        session->stats_handler.reset();
     }
     for (const auto &weak : endpoints) if (const auto view = weak.lock()) {
         view->state_handler.reset();
@@ -703,10 +952,50 @@ std::function<void()> nativeStop(const std::shared_ptr<LuaMedia> &context)
         if (auto client = weak.lock()) client->stop();
     };
 }
+internal::Route::Options rtcRouteOptions(const std::shared_ptr<LuaMedia> &context, RtcController::Send sender)
+{
+    auto controller = std::make_shared<RtcController>(std::move(sender),
+        [wake = context->wake] { wake->publish(); }, RtcController::Engines{});
+    context->rtc = controller;
+    auto stop = nativeStop(context);
+    internal::Route::Options options;
+    using K = internal::UpdateKind;
+    for (auto kind : {K::Call, K::CallSignal, K::GroupCall, K::GroupParticipant})
+        options.interests |= internal::Route::interest(kind);
+    options.update_capacity = 192;
+    options.observe = [controller](const auto &update) { controller->observe(update); };
+    options.on_close = [controller, stop](auto) { controller->shutdown(); stop(); };
+    options.on_settled = [wake = context->wake] { wake->publish(); };
+    return options;
+}
+
 void bindRoute(const std::shared_ptr<LuaMedia> &context, std::shared_ptr<internal::Route> route)
-{ context->route = std::move(route); }
+{
+    context->route = std::move(route);
+    if (context->rtc) context->rtc->bind(context->route);
+}
 void prepare(const std::shared_ptr<LuaMedia> &context) { if (context) context->prepare(); }
 void finish(const std::shared_ptr<LuaMedia> &context) noexcept { if (context && !context->closed) context->finish(); }
+void closeBeforeTransport(const std::shared_ptr<LuaMedia> &context)
+{
+    if (!context || context->closed || context->closing_client) return;
+    context->closing_client = true;
+    if (!context->rtc || !context->route) return;
+    const auto deadline = Clock::now() + std::chrono::seconds(2);
+    for (const auto &session : context->sessions)
+        if (session->rtc && !session->rtc->drained())
+            context->rtc->close(session->rtc);
+    const auto pending = [&] {
+        return std::any_of(context->sessions.begin(), context->sessions.end(),
+            [](const auto &s) { return s->rtc && !s->rtc->drained(); });
+    };
+    // Only the native actor and receiver make progress here. No Lua work is run
+    // and no new managed participation can be admitted after close begins.
+    while (pending() && context->route->status().state == internal::LocalState::Open &&
+           Clock::now() < deadline)
+        std::this_thread::sleep_until(std::min(deadline, Clock::now() + std::chrono::milliseconds(5)));
+}
+
 void close(const std::shared_ptr<LuaMedia> &context) noexcept { if (context) context->shutdown(); }
 int pushContext(lua_State *L, const std::shared_ptr<LuaMedia> &context)
 {
@@ -750,7 +1039,10 @@ int endpointNew(lua_State *L)
     if (overflow == "drop_oldest" && options.direction == Direction::Sink) options.policy = Policy::Live;
     else if (!overflow.empty()) throw std::invalid_argument("media: invalid overflow policy");
     lua_getfield(L, 1, "format");
-    options.format = format(L, -1, kind);
+    options.dynamic_video = kind == Kind::Video && options.direction == Direction::Sink &&
+        options.context == Context::Callback;
+    options.format = options.dynamic_video && lua_isnil(L, -1)
+        ? Format::video(640, 360, 30) : format(L, -1, kind);
     lua_pop(L, 1);
     lua_getfield(L, 1, "buffering");
     if (!lua_isnil(L, -1)) {
@@ -822,19 +1114,37 @@ int endpointClose(lua_State *L)
     return 0;
 }
 
+const char *trackRole(const LocalTrack &, const BoundSession &);
 int trackFormat(lua_State *L)
 {
     auto &track = *handle<LocalTrack>(L, 1, TrackName);
-    pushFormat(L, track.track->format);
+    if (auto session = track.owner.lock())
+        if (auto owner = session->owner.lock()) owner->syncTopology(session);
+    const auto observed = track.track->observedFormat();
+    pushFormat(L, observed.first);
+    integer(L, "rotation", observed.second);
     text(L, "direction", track.track->direction == Direction::Source ? "tx" : "rx");
+    integer(L, "id", track.id);
+    if (auto session = track.owner.lock()) text(L, "role", trackRole(track, *session));
+    if (track.remote) {
+        lua_createtable(L, 0, 2);
+        text(L, "kind", track.remote->participant.owner.kind == Sender::Kind::User ? "user" : "chat");
+        integer(L, "id", track.remote->participant.owner.id);
+        lua_setfield(L, -2, "participant");
+        boolean(L, "desired_subscription", track.remote->desired.has_value());
+        boolean(L, "applied_subscription", track.remote->applied.has_value());
+        boolean(L, "subscription_pending", track.remote->subscription_pending);
+        integer(L, "subscription_revision", track.remote->applied_revision);
+        boolean(L, "observed_frames", !track.remote->subscription_pending && track.remote->applied &&
+            track.track->observedFrames() > track.remote->observation_start);
+    }
     return 1;
 }
 
-int trackAttach(lua_State *L, Direction direction)
+void attachEndpoint(lua_State *L, const std::shared_ptr<LocalTrack> &track, int attachment, Direction direction)
 {
-    auto track = handle<LocalTrack>(L, 1, TrackName);
     auto owner = track->owner.lock();
-    require(owner && !owner->closed() && track->track->direction == direction,
+    require(owner && !owner->closed() && !track->retired && track->track->direction == direction,
             "media: attachment direction mismatch or session closed");
     std::shared_ptr<Endpoint> ep;
     std::shared_ptr<EndpointView> view;
@@ -842,13 +1152,13 @@ int trackAttach(lua_State *L, Direction direction)
     OwnerRef state_cb, error_cb, eof_cb, stats_cb;
     auto ctx = owner->owner.lock();
     require(ctx && !ctx->closed, "media: client closed");
-    if (!lua_isnoneornil(L, 2)) {
-        view = handle<EndpointView>(L, 2, EndpointName);
+    if (!lua_isnoneornil(L, attachment)) {
+        view = handle<EndpointView>(L, attachment, EndpointName);
         ep = view->endpoint;
         std::erase_if(ctx->endpoints, [](const auto &item) { return item.expired(); });
         require(ctx->endpoints.size() < 128, "media: endpoint observation limit");
         ctx->endpoints.reserve(ctx->endpoints.size() + 1);
-        tdlua_lua_get_value_uservalue(L, 2);
+        tdlua_lua_get_value_uservalue(L, attachment);
         auto scheduler = ctx->core.lock();
         auto load = [&](const char *name, OwnerRef &target) {
             lua_getfield(L, -1, name);
@@ -873,14 +1183,20 @@ int trackAttach(lua_State *L, Direction direction)
     track->seen_error = false;
     if (view) {
         view->owner = owner;
+        view->track = track;
         view->state_handler = std::move(state_cb);
         view->error_handler = std::move(error_cb);
         view->eof_handler = std::move(eof_cb);
         view->stats_handler = std::move(stats_cb);
         ctx->endpoints.emplace_back(view);
         ep->observeState(true);
+        updateStatsInterest(track);
     }
     ctx->wake->publish();
+}
+int trackAttach(lua_State *L, Direction direction)
+{
+    attachEndpoint(L, handle<LocalTrack>(L, 1, TrackName), 2, direction);
     lua_pushboolean(L, 1);
     return 1;
 }
@@ -909,7 +1225,7 @@ int endpointEvent(lua_State *L, std::string_view event, int cb)
     if (event == "stats") {
         view->seen_stats = UINT64_MAX;
         view->next_stats = {};
-        view->endpoint->observeStats(cb != 0);
+        if (auto track = view->track.lock()) updateStatsInterest(track);
     }
     if (owner && !owner->closed) owner->wake->publish();
     return 0;
@@ -925,7 +1241,8 @@ int trackEvent(lua_State *L, std::string_view event, int cb)
 {
     auto track = handle<LocalTrack>(L, 1, TrackName);
     if (cb) require(lua_isfunction(L, cb), "media: expected handler");
-    require(event == "state" || event == "format" || event == "error", "media: unknown track event");
+    require(event == "state" || event == "format" || event == "error" || event == "stats",
+            "media: unknown track event");
     auto session = track->owner.lock();
     auto owner = session ? session->owner.lock() : nullptr;
     require(owner && !owner->closed, "media: client closed");
@@ -935,11 +1252,13 @@ int trackEvent(lua_State *L, std::string_view event, int cb)
         owner->sessions.push_back(session);
     }
     auto &ref = event == "state" ? track->state_handler :
-        event == "format" ? track->format_handler : track->error_handler;
+        event == "format" ? track->format_handler :
+        event == "error" ? track->error_handler : track->stats_handler;
     ref.replace(L, cb, owner->core.lock());
     if (event == "state") track->seen_state.clear();
-    if (event == "format") track->seen_format = false;
+    if (event == "format") track->seen_format.reset();
     if (event == "error") track->seen_error = false;
+    if (event == "stats") { track->seen_stats = UINT64_MAX; track->next_stats = {}; updateStatsInterest(track); }
     owner->wake->publish();
     return 0;
 }
@@ -948,7 +1267,9 @@ int trackOff(lua_State *L) { const char *p = lua_tostring(L, 2); return trackEve
 int trackStateOn(lua_State *L) { return trackEvent(L, "state", 2); }
 int trackFormatOn(lua_State *L) { return trackEvent(L, "format", 2); }
 int trackErrorOn(lua_State *L) { return trackEvent(L, "error", 2); }
+int trackStatsOn(lua_State *L) { return trackEvent(L, "stats", 2); }
 
+#ifdef TDLUA_TESTING
 int sessionAdd(lua_State *L)
 {
     auto value = handle<BoundSession>(L, 1, SessionName);
@@ -968,10 +1289,13 @@ int sessionAdd(lua_State *L)
 
 int sessionStart(lua_State *L)
 {
-    require(startSession(handle<BoundSession>(L, 1, SessionName)), "media: cannot start session");
+    const auto &session = handle<BoundSession>(L, 1, SessionName);
+    require(!session->rtc && startSession(session), "media: cannot start session");
     lua_pushboolean(L, 1);
     return 1;
 }
+
+#endif
 
 int sessionStop(lua_State *L)
 {
@@ -983,7 +1307,9 @@ int sessionStop(lua_State *L)
 
 int sessionState(lua_State *L)
 {
-    lua_pushstring(L, localState(*handle<BoundSession>(L, 1, SessionName)));
+    const auto &session = *handle<BoundSession>(L, 1, SessionName);
+    if (session.rtc) pushRtcState(L, session);
+    else lua_pushstring(L, localState(session));
     return 1;
 }
 
@@ -996,7 +1322,9 @@ int sessionDrained(lua_State *L)
 
 int sessionTracks(lua_State *L)
 {
-    const auto &session = *handle<BoundSession>(L, 1, SessionName);
+    const auto &held = handle<BoundSession>(L, 1, SessionName);
+    if (auto owner = held->owner.lock()) owner->syncTopology(held);
+    const auto &session = *held;
     lua_createtable(L, session.closed() ? 0 : session.tracks.size(), 0);
     if (!session.closed()) {
         int index = 0;
@@ -1005,24 +1333,370 @@ int sessionTracks(lua_State *L)
     return 1;
 }
 
+int sessionId(lua_State *L)
+{
+    const auto &s = handle<BoundSession>(L, 1, SessionName);
+    const int id = s->rtc ? s->rtc->status().id : 0;
+    if (id) lua_pushinteger(L, id);
+    else lua_pushnil(L);
+    return 1;
+}
+
+int sessionKind(lua_State *L)
+{
+    const auto &s = handle<BoundSession>(L, 1, SessionName);
+    lua_pushstring(L, !s->rtc ? "local" : s->rtc->status().kind == RtcKind::Group ? "group_rtc" : "private");
+    return 1;
+}
+
+int sessionReady(lua_State *L)
+{
+    auto s = handle<BoundSession>(L, 1, SessionName);
+    auto owner = s->owner.lock();
+    auto scheduler = owner ? owner->core.lock() : nullptr;
+    require(s->rtc && scheduler, "media: session has no RTC readiness");
+    if (!s->readiness) {
+        s->readiness = scheduler->future(true);
+        scheduler->retainManagedState(s->readiness);
+        s->readiness_pinned = true;
+        owner->settleReady(s);
+    }
+    pushManagedHandle(L, s->readiness, "tdlua.future");
+    return 1;
+}
+
+int sessionTransport(lua_State *L)
+{
+    const auto &s = handle<BoundSession>(L, 1, SessionName);
+    if (!s->rtc) lua_pushnil(L);
+    else lua_pushstring(L, connectionName(s->rtc->status().transport));
+    return 1;
+}
+
+int sessionMute(lua_State *L)
+{
+    auto session = handle<BoundSession>(L, 1, SessionName);
+    auto owner = session->owner.lock();
+    require(lua_isboolean(L, 2), "media: expected mute boolean");
+    require(owner && session->rtc && !session->closed() &&
+            owner->rtc->setPrivateMute(session->rtc, lua_toboolean(L, 2)),
+            "media: use the TDLib participant mute API for group RTC");
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
+int sessionCapabilities(lua_State *L)
+{
+    const auto &s = handle<BoundSession>(L, 1, SessionName);
+    lua_createtable(L, 0, 3);
+    boolean(L, "mixed_audio", s->rtc && s->rtc->status().kind == RtcKind::Group);
+    boolean(L, "video_subscription", s->rtc && s->rtc->status().kind == RtcKind::Group);
+    boolean(L, "video_tx", s->rtc && s->rtc->options.video);
+    return 1;
+}
+
+const char *trackRole(const LocalTrack &t, const BoundSession &session)
+{
+    if (t.track->format.kind == Kind::Video) return "camera";
+    if (t.track->direction == Direction::Source) return "microphone";
+    return session.rtc && session.rtc->status().kind == RtcKind::Group ? "mixed" : "peer";
+}
+
+int trackId(lua_State *L)
+{
+    lua_pushinteger(L, static_cast<lua_Integer>(handle<LocalTrack>(L, 1, TrackName)->id));
+    return 1;
+}
+
+int sourceAttachment(lua_State *L)
+{
+    auto track = handle<LocalTrack>(L, 1, TrackName);
+    if (track->track->direction != Direction::Source || !track->current || track->retired) lua_pushnil(L);
+    else push(L, track->current, EndpointName);
+    return 1;
+}
+
+int sinkAttachment(lua_State *L)
+{
+    auto track = handle<LocalTrack>(L, 1, TrackName);
+    if (track->track->direction != Direction::Sink || !track->current || track->retired) lua_pushnil(L);
+    else push(L, track->current, EndpointName);
+    return 1;
+}
+
+int trackState(lua_State *L)
+{
+    auto track = handle<LocalTrack>(L, 1, TrackName);
+    auto attachment = track->track->endpoint();
+    const auto session = track->owner.lock();
+    lua_pushstring(L, track->retired || !session || session->closed() ? "closed"
+        : attachment ? stateName(attachment->state()) : "idle");
+    return 1;
+}
+
+int trackStats(lua_State *L)
+{
+    auto track = handle<LocalTrack>(L, 1, TrackName);
+    if (track->current) {
+        push(L, track->current, EndpointName);
+        lua_replace(L, 1);
+        endpointStats(L);
+    } else lua_newtable(L);
+    integer(L, "attachment_contention", track->track->attachmentContention());
+    return 1;
+}
+
+int sessionStats(lua_State *L)
+{
+    const auto &s = handle<BoundSession>(L, 1, SessionName);
+    pushLosses(L, sessionLosses(*s));
+    integer(L, "native_bytes", s->session->budget()->used());
+    integer(L, "tracks", s->tracks.size());
+    integer(L, "pending_callbacks", s->running);
+    return 1;
+}
+
+Sender readSender(lua_State *L, int index)
+{
+    if (lua_isnoneornil(L, index)) return {};
+    require(lua_istable(L, index), "media: expected participant identity");
+    const auto kind = stringField(L, index, "kind");
+    lua_getfield(L, index, "id");
+    lua_Integer id = 0;
+    const bool valid = tdlua_lua_integer_value(L, -1, id);
+    lua_pop(L, 1);
+    require(valid && ((kind == "user" && id > 0) || (kind == "chat" && id < 0)),
+            "media: invalid participant identity");
+    require(id > -9007199254740992LL && id < 9007199254740992LL,
+            "media: participant identity exceeds TDLib int53");
+    return {kind == "user" ? Sender::Kind::User : Sender::Kind::Chat, id};
+}
+
+int sessionTrack(lua_State *L)
+{
+    auto session = handle<BoundSession>(L, 1, SessionName);
+    require(lua_istable(L, 2), "media: expected track selector table");
+    if (auto owner = session->owner.lock()) owner->syncTopology(session);
+    const auto kind = stringField(L, 2, "kind");
+    const auto direction = stringField(L, 2, "direction");
+    const auto role = stringField(L, 2, "role");
+    lua_getfield(L, 2, "participant");
+    const auto participant = readSender(L, lua_gettop(L));
+    lua_pop(L, 1);
+    std::shared_ptr<LocalTrack> match;
+    if (!session->closed()) for (const auto &track : session->tracks) {
+        if (!kind.empty() && kind != (track->track->format.kind == Kind::Audio ? "audio" : "video")) continue;
+        if (!direction.empty() && direction != (track->track->direction == Direction::Source ? "tx" : "rx")) continue;
+        if (!role.empty() && role != trackRole(*track, *session)) continue;
+        if (participant.id && (!track->remote || track->remote->participant.owner != participant)) continue;
+        require(!match, "media: ambiguous track selection");
+        match = track;
+    }
+    if (match) push(L, match, TrackName);
+    else lua_pushnil(L);
+    return 1;
+}
+
+int subscribeTrack(lua_State *L, std::optional<VideoSubscription::Quality> quality)
+{
+    auto track = handle<LocalTrack>(L, 1, TrackName);
+    auto session = track->owner.lock();
+    auto owner = session ? session->owner.lock() : nullptr;
+    require(owner && session->rtc && track->remote && !track->retired && !session->closed(),
+            "media: subscription requires a live remote camera track");
+    owner->syncTopology(session);
+    require(!track->retired, "media: remote camera track retired");
+    require(owner->rtc->subscription(session->rtc, track->track, quality),
+            "media: subscription command not admitted");
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
+int trackSubscribe(lua_State *L)
+{
+    using Quality = VideoSubscription::Quality;
+    auto quality = Quality::Full;
+    if (!lua_isnoneornil(L, 2)) {
+        require(lua_istable(L, 2), "media: expected subscription options");
+        const auto requested = stringField(L, 2, "quality");
+        if (requested == "thumbnail") quality = Quality::Thumbnail;
+        else if (requested == "medium") quality = Quality::Medium;
+        else require(requested.empty() || requested == "full", "media: unsupported video quality");
+    }
+    return subscribeTrack(L, quality);
+}
+
+int trackUnsubscribe(lua_State *L) { return subscribeTrack(L, std::nullopt); }
+
+int contextSessions(lua_State *L)
+{
+    auto owner = handle<LuaMedia>(L, 1, ContextName);
+    lua_createtable(L, owner->sessions.size(), 0);
+    int index = 0;
+    for (const auto &session : owner->sessions) if (session->rtc) {
+        push(L, session, SessionName);
+        lua_rawseti(L, -2, ++index);
+    }
+    return 1;
+}
+
+int contextSession(lua_State *L)
+{
+    auto owner = handle<LuaMedia>(L, 1, ContextName);
+    const auto *kind = lua_tostring(L, 2);
+    lua_Integer id = 0;
+    require(kind && tdlua_lua_integer_value(L, 3, id) && id > 0 && id <= INT32_MAX,
+            "media: expected session kind and local ID");
+    for (const auto &session : owner->sessions) if (session->rtc) {
+        const auto status = session->rtc->status();
+        if (status.id == id && std::string_view(kind) ==
+                (status.kind == RtcKind::Group ? "group_rtc" : "private")) {
+            push(L, session, SessionName);
+            return 1;
+        }
+    }
+    lua_pushnil(L);
+    return 1;
+}
+
+int openRtc(lua_State *L, Entry operation)
+{
+    auto owner = handle<LuaMedia>(L, 1, ContextName);
+    require(owner->rtc && !owner->closed, "media: client RTC coordinator closed");
+    int id_index = 2, opts = 3;
+    if (operation == Entry::Attach) {
+        const char *kind = lua_tostring(L, 2);
+        require(kind && std::string_view(kind) == "private", "media: only pending private calls are attachable");
+        id_index = 3;
+        opts = 4;
+    }
+    lua_Integer id = 0;
+    const auto max_id = operation == Entry::Call ? 9007199254740991LL : INT32_MAX;
+    require(tdlua_lua_integer_value(L, id_index, id) && id > 0 && id <= max_id, "media: invalid RTC target ID");
+    if (lua_isnoneornil(L, opts)) {
+        lua_newtable(L);
+        opts = lua_gettop(L);
+    }
+    require(lua_istable(L, opts), "media: expected RTC options table");
+    const bool group = operation == Entry::Join;
+    RtcOptions config{operation, id};
+    config.muted = flag(L, opts, "muted");
+    if (group) {
+        config.invite_hash = stringField(L, opts, "invite_hash");
+        require(config.invite_hash.size() <= 256, "media: invite hash too long");
+        lua_getfield(L, opts, "participant");
+        config.sender = readSender(L, lua_gettop(L));
+        lua_pop(L, 1);
+    }
+    struct Spec { Kind kind; Direction direction; int index; Format format; };
+    std::vector<Spec> specs;
+    std::vector<const Endpoint *> prepared;
+    for (const auto media_kind : {Kind::Audio, Kind::Video}) {
+        const bool video = media_kind == Kind::Video;
+        lua_getfield(L, opts, video ? "video" : "audio");
+        const int table = lua_gettop(L);
+        const bool options = lua_istable(L, table);
+        require(options || lua_isnil(L, table) || (video && lua_isboolean(L, table)),
+                "media: invalid audio or video options");
+        if (video && !(options || lua_toboolean(L, table))) continue;
+        if (video) config.video = true;
+        for (auto direction : {Direction::Source, Direction::Sink}) {
+            if (options) lua_getfield(L, table, direction == Direction::Source ? "source" : "sink");
+            else lua_pushnil(L);
+            const int endpoint_index = lua_gettop(L);
+            if (group && video && direction == Direction::Sink) {
+                require(lua_isnil(L, endpoint_index), "media: attach group video sinks to participant tracks");
+                continue;
+            }
+            auto format = video ? Format::video(640, 360, 30) : Format::audio();
+            if (!lua_isnil(L, endpoint_index)) {
+                const auto ep = handle<EndpointView>(L, endpoint_index, EndpointName)->endpoint;
+                require(ep->options.direction == direction && ep->options.format.kind == media_kind &&
+                        ep->state() == State::Idle && std::find(prepared.begin(), prepared.end(), ep.get()) == prepared.end(),
+                        "media: incompatible or consumed initial attachment");
+                prepared.push_back(ep.get());
+                format = ep->options.format;
+            }
+            specs.push_back({media_kind, direction, endpoint_index, format});
+        }
+    }
+    auto session = createEngineSession(owner);
+    RtcTracks tracks;
+    try {
+        for (const auto &spec : specs) {
+            auto track = addEngineTrack(session, spec.format, spec.direction);
+            if (!lua_isnil(L, spec.index))
+                attachEndpoint(L, session->tracks.back(), spec.index, spec.direction);
+            auto &slot = spec.kind == Kind::Audio
+                ? (spec.direction == Direction::Source ? tracks.audio_tx : tracks.audio_rx)
+                : (spec.direction == Direction::Source ? tracks.video_tx : tracks.video_rx);
+            slot = std::move(track);
+        }
+        session->rtc = std::make_shared<Participation>(std::move(config), std::move(tracks), session->session,
+                                                      owner->route, session->generation);
+        require(owner->rtc->open(session->rtc), "media: RTC operation was not admitted");
+    } catch (...) {
+        session->session->stop();
+        owner->route->revoke(session->generation);
+        owner->native->remove(session->session);
+        std::erase(owner->sessions, session);
+        throw;
+    }
+    pushSession(L, session);
+    return 1;
+}
+
+int contextCall(lua_State *L) { return openRtc(L, Entry::Call); }
+int contextAccept(lua_State *L) { return openRtc(L, Entry::Accept); }
+int contextAttach(lua_State *L) { return openRtc(L, Entry::Attach); }
+int contextJoin(lua_State *L) { return openRtc(L, Entry::Join); }
+#ifdef TDLUA_TESTING
+int engineSmoke(lua_State *L)
+{
+    lua_pushboolean(L, rtcFactorySmoke());
+    Frame decoded;
+    decoded.video_format = Format::video(320, 180, 30);
+    decoded.bytes = decoded.video_format->unit;
+    decoded.rotation = 90;
+    pushInfo(L, decoded, Format::video(640, 360, 30));
+    return 2;
+}
+int controlledSmoke(lua_State *L) { lua_pushboolean(L, rtcControlledSmoke()); return 1; }
+#endif
+
 int sessionEvent(lua_State *L, std::string_view name, int cb)
 {
     auto session = handle<BoundSession>(L, 1, SessionName);
     auto owner = session->owner.lock();
     require(owner && !owner->closed, "media: client closed");
-    require(name == "state" || name == "track_added" || name == "track_removed",
-            "media: unknown session event");
+    require(name == "state" || name == "track_added" || name == "track_removed" ||
+            (session->rtc && (name == "error" || name == "stats")), "media: unknown session event");
     if (cb) require(lua_isfunction(L, cb), "media: expected handler");
     // A terminal handle may schedule one fresh state snapshot per registration.
     if (std::find(owner->sessions.begin(), owner->sessions.end(), session) == owner->sessions.end()) {
-        if (!cb || name != "state") return 0;
+        if (!cb || (name != "state" && name != "error" && name != "stats")) return 0;
         require(owner->sessions.size() < 4, "media: session notification limit");
         owner->sessions.push_back(session);
     }
     auto &slot = name == "state" ? session->state_handler :
-        name == "track_added" ? session->added_handler : session->removed_handler;
+        name == "track_added" ? session->added_handler : name == "error" ? session->error_handler :
+        name == "stats" ? session->stats_handler : session->removed_handler;
     slot.replace(L, cb, owner->core.lock());
-    if (name == "state") session->seen_state.clear();
+    if (name == "state") { session->seen_state.clear(); session->seen_status = UINT64_MAX; }
+    if (name == "error") session->seen_error.clear();
+    if (name == "stats") {
+        session->seen_stats = UINT64_MAX;
+        session->next_stats = {};
+        for (auto &track : session->tracks) updateStatsInterest(track);
+    }
+    if (name == "track_added") {
+        owner->syncTopology(session);
+        for (auto &track : session->tracks) track->announced = false;
+    }
+    if (name == "track_removed" && session->rtc) {
+        // A new subscription starts at the current topology, with no replay of removals.
+        ++session->remove_registration;
+    }
     if (name == "track_added") session->added = session->closed() ? session->tracks.size() : 0;
     if (name == "track_removed") session->removed = session->closed() ? session->tracks.size() : 0;
     owner->wake->publish();
@@ -1041,6 +1715,8 @@ int sessionOff(lua_State *L)
     return sessionEvent(L, event, 0);
 }
 int onState(lua_State *L) { return sessionEvent(L, "state", 2); }
+int onSessionStats(lua_State *L) { return sessionEvent(L, "stats", 2); }
+int onSessionError(lua_State *L) { return sessionEvent(L, "error", 2); }
 int onTrackAdded(lua_State *L) { return sessionEvent(L, "track_added", 2); }
 int onTrackRemoved(lua_State *L) { return sessionEvent(L, "track_removed", 2); }
 
@@ -1078,6 +1754,26 @@ int gate(lua_State *L)
     return 2;
 }
 
+struct HeldCredits { std::vector<FramePtr> leases; };
+constexpr const char *HeldCreditsName = "tdlua.media.test-held-credits";
+int releaseCredits(lua_State *L)
+{
+    auto held = handle<HeldCredits>(L, lua_upvalueindex(1), HeldCreditsName);
+    held->leases.clear();
+    return 0;
+}
+int holdCredits(lua_State *L)
+{
+    auto ep = handle<EndpointView>(L, 2, EndpointName)->endpoint;
+    require(ep->state() == State::Active, "media: attach source before holding credit");
+    auto held = std::make_shared<HeldCredits>();
+    while (auto reserve = ep->reserve(ep->options.format.unit)) held->leases.push_back(std::move(reserve));
+    require(!held->leases.empty(), "media: no test credit");
+    push(L, held, HeldCreditsName);
+    lua_pushcclosure(L, checkedCall<releaseCredits>, 1);
+    return 1;
+}
+
 int smoke(lua_State *L) { lua_pushboolean(L, nativeSmoke()); return 1; }
 #endif
 
@@ -1108,7 +1804,9 @@ std::shared_ptr<Track> addEngineTrack(const std::shared_ptr<BoundSession> &sessi
                                       Format format, Direction direction)
 {
     auto track = session->session->add(format, direction);
-    session->tracks.push_back(std::make_shared<LocalTrack>(track, session));
+    auto handle = std::make_shared<LocalTrack>(track, session);
+    handle->id = ++session->last_track;
+    session->tracks.push_back(std::move(handle));
     if (auto owner = session->owner.lock()) owner->wake->publish();
     return track;
 }
@@ -1129,22 +1827,36 @@ void pushSession(lua_State *L, const std::shared_ptr<BoundSession> &session)
 void registerModule(lua_State *L)
 {
     const luaL_Reg context[] = {
+        {"call", checkedCall<contextCall>}, {"accept", checkedCall<contextAccept>},
+        {"attach", checkedCall<contextAttach>}, {"join_video_chat", checkedCall<contextJoin>},
+        {"sessions", checkedCall<contextSessions>}, {"session", checkedCall<contextSession>},
 #ifdef TDLUA_TESTING
         {"_local_session", checkedCall<localSession>}, {"_engine_session", checkedCall<engineSession>},
-        {"_gate", checkedCall<gate>},
+        {"_gate", checkedCall<gate>}, {"_hold_credits", checkedCall<holdCredits>},
 #endif
         {nullptr, nullptr}};
     const luaL_Reg session[] = {
+#ifdef TDLUA_TESTING
         {"_add_pair", checkedCall<sessionAdd>}, {"_start", checkedCall<sessionStart>},
+#endif
         {"close", checkedCall<sessionStop>}, {"state", checkedCall<sessionState>},
         {"drained", checkedCall<sessionDrained>}, {"tracks", checkedCall<sessionTracks>},
+        {"id", checkedCall<sessionId>}, {"kind", checkedCall<sessionKind>},
+        {"ready", checkedCall<sessionReady>}, {"transport", checkedCall<sessionTransport>},
+        {"track", checkedCall<sessionTrack>}, {"capabilities", checkedCall<sessionCapabilities>},
+        {"stats", checkedCall<sessionStats>}, {"set_muted", checkedCall<sessionMute>},
         {"on", checkedCall<sessionOn>}, {"off", checkedCall<sessionOff>},
         {"onState", checkedCall<onState>}, {"onTrackAdded", checkedCall<onTrackAdded>},
+        {"onError", checkedCall<onSessionError>}, {"onStats", checkedCall<onSessionStats>},
         {"onTrackRemoved", checkedCall<onTrackRemoved>}, {nullptr, nullptr}};
-    const luaL_Reg track[] = {{"info", checkedCall<trackFormat>},
+    const luaL_Reg track[] = {{"info", checkedCall<trackFormat>}, {"format", checkedCall<trackFormat>},
+        {"id", checkedCall<trackId>}, {"state", checkedCall<trackState>}, {"stats", checkedCall<trackStats>},
+        {"source", checkedCall<sourceAttachment>}, {"sink", checkedCall<sinkAttachment>},
+        {"subscribe", checkedCall<trackSubscribe>}, {"unsubscribe", checkedCall<trackUnsubscribe>},
         {"set_source", checkedCall<setSource>}, {"set_sink", checkedCall<setSink>},
         {"on", checkedCall<trackOn>}, {"off", checkedCall<trackOff>}, {"onState", checkedCall<trackStateOn>},
-        {"onFormat", checkedCall<trackFormatOn>}, {"onError", checkedCall<trackErrorOn>}, {nullptr, nullptr}};
+        {"onFormat", checkedCall<trackFormatOn>}, {"onError", checkedCall<trackErrorOn>},
+        {"onStats", checkedCall<trackStatsOn>}, {nullptr, nullptr}};
     const luaL_Reg endpoint[] = {{"state", checkedCall<endpointState>}, {"stats", checkedCall<endpointStats>},
         {"format", checkedCall<endpointFormat>}, {"close", checkedCall<endpointClose>},
         {"on", checkedCall<endpointOn>}, {"off", checkedCall<endpointOff>}, {"onState", checkedCall<endpointStateOn>},
@@ -1154,7 +1866,17 @@ void registerModule(lua_State *L)
     metatable<BoundSession>(L, SessionName, session);
     metatable<LocalTrack>(L, TrackName, track);
     metatable<EndpointView>(L, EndpointName, endpoint);
+#ifdef TDLUA_TESTING
+    const luaL_Reg held_methods[] = {{nullptr, nullptr}};
+    metatable<HeldCredits>(L, HeldCreditsName, held_methods);
+#endif
     lua_newtable(L);
+    lua_pushcfunction(L, [](lua_State *state) {
+        tdlua_lua_push_integer(state, std::chrono::duration_cast<std::chrono::microseconds>(
+            Clock::now().time_since_epoch()).count());
+        return 1;
+    });
+    lua_setfield(L, -2, "monotonic_us");
     for (int direction = 0; direction < 2; ++direction) {
         lua_newtable(L);
         for (int type = 0; type < 2; ++type) {
@@ -1168,6 +1890,10 @@ void registerModule(lua_State *L)
 #ifdef TDLUA_TESTING
     lua_pushcfunction(L, checkedCall<smoke>);
     lua_setfield(L, -2, "_native_smoke");
+    lua_pushcfunction(L, checkedCall<engineSmoke>);
+    lua_setfield(L, -2, "_rtc_smoke");
+    lua_pushcfunction(L, checkedCall<controlledSmoke>);
+    lua_setfield(L, -2, "_rtc_controlled_smoke");
 #endif
     lua_setfield(L, -2, "media");
 }

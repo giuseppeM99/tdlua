@@ -1,0 +1,388 @@
+// SPDX-License-Identifier: BSD-3-Clause
+#include "tdlua/media/rtc_controller.h"
+#include <condition_variable>
+#include <mutex>
+#include <stdexcept>
+#include <thread>
+
+namespace tdlua::media {
+namespace {
+namespace in = internal;
+using namespace std::chrono_literals;
+using Op = RtcRequest::Op;
+
+void expect(bool pass, const char *why)
+{
+    if (!pass) throw std::runtime_error(why);
+}
+
+template<class Predicate>
+void eventually(Predicate predicate, const char *why)
+{
+    const auto limit = Clock::now() + 2s;
+    while (!predicate() && Clock::now() < limit) std::this_thread::sleep_for(1ms);
+    expect(predicate(), why);
+}
+
+struct Observed {
+    std::mutex mutex;
+    std::vector<std::string> input;
+    std::atomic<unsigned> created{0}, stopped{0}, subscribed{0};
+    bool emit_payload = true;
+    std::atomic<bool> defer_subscription{false};
+    std::function<void()> pending_subscription;
+};
+
+class FakeRtc final : public RtcEngine {
+public:
+    FakeRtc(std::shared_ptr<Observed> records, RtcCallbacks callbacks)
+        : records_(std::move(records)), callbacks_(std::move(callbacks)) { ++records_->created; }
+    void signal(std::string data) override {
+        std::lock_guard lock(records_->mutex);
+        records_->input.push_back(std::move(data));
+    }
+    void setMuted(bool) override {}
+    void joinPayload(std::function<void(std::uint32_t, std::string)> reply) override {
+        if (records_->emit_payload) reply(77, "local-offer");
+    }
+    bool applyJoin(std::string reply) override {
+        if (reply != "remote-answer") return false;
+        callbacks_.connection(Connection::Connected);
+        return true;
+    }
+    void participants(std::vector<Participant>) override {}
+    void subscribe(std::vector<VideoSubscription> wanted, std::function<void()> completion) override {
+        records_->subscribed = unsigned(wanted.size());
+        if (!completion) return;
+        if (records_->defer_subscription) {
+            std::lock_guard lock(records_->mutex);
+            records_->pending_subscription = std::move(completion);
+        } else completion();
+    }
+    void stop() override { ++records_->stopped; }
+private:
+    std::shared_ptr<Observed> records_;
+    RtcCallbacks callbacks_;
+};
+
+struct Fixture {
+    struct Sent { std::uint64_t id; RtcRequest request; };
+    struct Shared {
+        std::mutex mutex;
+        std::deque<Sent> sent;
+        std::shared_ptr<Observed> records = std::make_shared<Observed>();
+        std::uint64_t sequence = 0;
+    };
+
+    std::shared_ptr<Shared> shared = std::make_shared<Shared>();
+    std::shared_ptr<RtcController> controller;
+    std::shared_ptr<in::Route> route;
+    explicit Fixture(std::chrono::milliseconds timeout = std::chrono::seconds(20),
+                     bool emit_payload = true, unsigned signal_count = 1)
+    {
+        auto state = shared;
+        state->records->emit_payload = emit_payload;
+        auto create = [records = state->records](const RtcTracks &, RtcCallbacks callbacks) {
+            return std::make_unique<FakeRtc>(records, std::move(callbacks));
+        };
+        RtcController::Engines engines;
+        engines.control_timeout = timeout;
+        engines.protocol = [] { return Protocol{65, 92, {"controlled"}}; };
+        engines.private_call = [create, signal_count](const CallSnapshot &, const RtcTracks &tracks, RtcCallbacks callbacks) {
+            auto result = create(tracks, callbacks);
+            callbacks.connection(Connection::Connected);
+            callbacks.signal("engine-signal");
+            for (unsigned i = 1; i < signal_count; ++i)
+                callbacks.signal("engine-signal-" + std::to_string(i));
+            return result;
+        };
+        engines.group = [create](const RtcTracks &tracks, RtcCallbacks callbacks, bool) {
+            return create(tracks, std::move(callbacks));
+        };
+        controller = std::make_shared<RtcController>(
+            [state](const auto &route, const auto &scope, const auto &request, auto limit, auto done) {
+                std::lock_guard lock(state->mutex);
+                const auto id = ++state->sequence;
+                auto waiter = route->admit(id, scope, in::Lane::Control, request.charge(), limit, std::move(done));
+                if (waiter) state->sent.push_back({id, request});
+                return waiter;
+            }, [] {}, std::move(engines));
+        in::Route::Options options;
+        if (signal_count > 1) options.update_capacity = 192;
+        options.observe = [owner = controller](const auto &update) { owner->observe(update); };
+        options.on_close = [owner = controller](auto) { owner->shutdown(); };
+        route = std::make_shared<in::Route>(std::make_shared<in::Budget>(), std::move(options), [] {});
+        controller->bind(route);
+        route->start();
+    }
+    ~Fixture() { route->close(in::LocalState::TransportTerminal, true); }
+
+    Sent take(Op expected)
+    {
+        eventually([&] { std::lock_guard lock(shared->mutex); return !shared->sent.empty(); },
+                   "TDLib request did not reach controlled transport");
+        std::lock_guard lock(shared->mutex);
+        auto result = std::move(shared->sent.front());
+        shared->sent.pop_front();
+        expect(result.request.op == expected, "wrong TDLib operation or duplicate cleanup");
+        return result;
+    }
+    bool empty()
+    {
+        std::lock_guard lock(shared->mutex);
+        return shared->sent.empty();
+    }
+    void reply(const Sent &sent, in::Reply reply)
+    {
+        route->settle(sent.id, in::Outcome::Completed, std::move(reply));
+    }
+    std::shared_ptr<Participation> open(Entry op, int id)
+    {
+        auto session = std::make_shared<Session>(clientBudget(), [] {});
+        RtcTracks tracks{session->add(Format::audio(), Direction::Source),
+                         session->add(Format::audio(), Direction::Sink), {}, {}};
+        auto call = std::make_shared<Participation>(RtcOptions{op, id}, tracks, session, route, route->resource());
+        expect(controller->open(call), "open admitted");
+        return call;
+    }
+    void update(in::UpdateKind kind, int id, RtcUpdate update)
+    {
+        in::Update envelope;
+        envelope.kind = kind;
+        envelope.local_id = id;
+        envelope.rtc = std::make_shared<RtcUpdate>(std::move(update));
+        route->publish(std::move(envelope));
+    }
+    void privateState(int id, bool outgoing, CallSnapshot::State state)
+    {
+        RtcUpdate event;
+        event.call.id = id;
+        event.call.user = 22;
+        event.call.outgoing = outgoing;
+        event.call.state = state;
+        update(in::UpdateKind::Call, id, std::move(event));
+    }
+    void signal(int id, std::string data)
+    {
+        RtcUpdate event;
+        event.signal = std::move(data);
+        update(in::UpdateKind::CallSignal, id, std::move(event));
+    }
+    void member(int owner, std::string endpoint, bool present = true)
+    {
+        RtcUpdate update;
+        update.participant = {{Sender::Kind::User, owner}, std::uint32_t(100 + owner),
+            present, false, false, std::move(endpoint), {{"SIM", {std::uint32_t(200 + owner)}}}};
+        this->update(in::UpdateKind::GroupParticipant, 9, std::move(update));
+    }
+};
+
+void privateOutgoing()
+{
+    Fixture f;
+    auto call = f.open(Entry::Call, 22);
+    const auto request = f.take(Op::Create);
+    f.privateState(4, true, CallSnapshot::State::Pending);
+    f.signal(4, "early");
+    f.reply(request, {in::ReplyKind::CallId, 4});
+    eventually([&] { return call->status().signaling_confirmed; }, "create completion");
+    expect(call->status().phase == Phase::Pending && f.shared->records->created == 0,
+           "pending/ringing must not start the engine");
+    f.privateState(4, true, CallSnapshot::State::Ready);
+    const auto emitted = f.take(Op::Signal);
+    expect(emitted.request.payload == "engine-signal", "outgoing signaling");
+    f.reply(emitted, {in::ReplyKind::Ok});
+    eventually([&] { return call->status().was_ready; }, "engine readiness");
+    {
+        std::lock_guard lock(f.shared->records->mutex);
+        expect(f.shared->records->input == std::vector<std::string>{"early"}, "early signal routed once");
+    }
+    f.privateState(4, true, CallSnapshot::State::HangingUp);
+    eventually([&] { return call->status().remote == RemoteEnd::Pending; }, "controlled raw hangup");
+    expect(!call->drained() && f.empty(), "hanging up is neither remote confirmation nor a duplicate discard");
+    f.privateState(4, true, CallSnapshot::State::Terminal);
+    f.signal(4, "late");
+    eventually([&] { return call->drained(); }, "remote terminal and engine drain");
+    expect(f.empty(), "remote terminal never triggers redundant discard");
+
+    auto next = f.open(Entry::Call, 22);
+    const auto late = f.take(Op::Create);
+    expect(f.controller->close(next), "concurrent close before create completion");
+    f.reply(late, {in::ReplyKind::CallId, 5});
+    const auto discard = f.take(Op::Discard);
+    expect(discard.request.call_id == 5, "compensate only owned late create");
+    f.reply(discard, {in::ReplyKind::Ok});
+    eventually([&] { return next->drained(); }, "late create compensation drained");
+    expect(f.shared->records->created == 1, "cancelled create did not start engine");
+}
+
+void privateSignalingBurst()
+{
+    Fixture f(20s, true, 40);
+    auto call = f.open(Entry::Call, 22);
+    f.reply(f.take(Op::Create), {in::ReplyKind::CallId, 14});
+    f.privateState(14, true, CallSnapshot::State::Ready);
+    auto sent = f.take(Op::Signal);
+    expect(sent.request.payload == "engine-signal", "first signal stays first");
+    auto fence = std::make_shared<std::atomic<bool>>(false);
+    expect(f.route->post(f.route->resource(), [fence] { fence->store(true); }), "actor fence");
+    eventually([&] { return fence->load(); }, "burst queued");
+    expect(f.empty(), "exactly one in-flight request after burst");
+    for (unsigned i = 1; i < 40; ++i) {
+        f.reply(sent, {in::ReplyKind::Ok});
+        sent = f.take(Op::Signal);
+        expect(sent.request.payload == "engine-signal-" + std::to_string(i), "queued signaling stays ordered");
+    }
+    f.reply(sent, {in::ReplyKind::Ok});
+    f.privateState(14, true, CallSnapshot::State::Terminal);
+    eventually([&] { return call->drained(); }, "signaling and engine drain");
+    expect(f.empty(), "no extra send after drain");
+}
+
+void privateIncoming()
+{
+    Fixture f;
+    f.privateState(6, false, CallSnapshot::State::Pending);
+    auto attached = f.open(Entry::Attach, 6);
+    eventually([&] { return attached->status().signaling_confirmed; }, "raw call attaches before accept");
+    expect(f.empty() && f.shared->records->created == 0, "attach has no network side effect");
+    f.privateState(6, false, CallSnapshot::State::Terminal);
+    eventually([&] { return attached->drained(); }, "reject before ready");
+    f.privateState(7, false, CallSnapshot::State::Pending);
+    auto accepted = f.open(Entry::Accept, 7);
+    const auto accept = f.take(Op::Accept);
+    f.privateState(7, false, CallSnapshot::State::Ready);
+    f.reply(accept, {in::ReplyKind::Ok});
+    f.reply(f.take(Op::Signal), {in::ReplyKind::Ok});
+    eventually([&] { return accepted->status().was_ready; }, "accept correlates earlier ready update");
+    expect(f.controller->close(accepted), "local close posted");
+    expect(f.controller->close(accepted), "repeated close posted");
+    f.reply(f.take(Op::Discard), {in::ReplyKind::Ok});
+    eventually([&] { return accepted->drained(); }, "local close drained");
+    expect(f.empty(), "one discard after repeated close");
+}
+
+void timedCreate()
+{
+    Fixture f(30ms);
+    auto call = f.open(Entry::Call, 22);
+    const auto request = f.take(Op::Create);
+    eventually([&] { return call->status().remote == RemoteEnd::Uncertain; },
+               "native deadline changes local state");
+    expect(!call->drained() && f.route->status().in_flight.requests == 1,
+           "expired deadline retains transport credit");
+    f.reply(request, {in::ReplyKind::CallId, 15});
+    const auto discard = f.take(Op::Discard);
+    expect(discard.request.call_id == 15, "late owned call is compensated after deadline");
+    f.reply(discard, {in::ReplyKind::Ok});
+    eventually([&] { return call->drained(); }, "deadline reconciliation drains");
+    expect(call->status().remote == RemoteEnd::Confirmed && f.shared->records->created == 0,
+           "late timed-out create cleaned exactly once");
+}
+
+void timedGroupPreparation()
+{
+    Fixture f(60ms, false);
+    auto reading = f.open(Entry::Join, 9);
+    const auto request = f.take(Op::GetGroup);
+    eventually([&] { return reading->status().phase == Phase::Failed; }, "group state deadline");
+    expect(!reading->drained() && f.route->status().in_flight.requests == 1,
+           "expired group state request still holds transport credit");
+    auto group_info = std::make_shared<RtcUpdate>();
+    group_info->group = {9, true, true, false, false, false, false, {}};
+    f.reply(request, {in::ReplyKind::Group, 0, {}, group_info});
+    eventually([&] { return reading->drained(); }, "late group state settles after invalidation");
+    expect(f.empty() && f.shared->records->created == 0, "late group state cannot start transport");
+    auto preparing = f.open(Entry::Join, 9);
+    f.reply(f.take(Op::GetGroup), {in::ReplyKind::Group, 0, {}, group_info});
+    eventually([&] { return preparing->drained(); }, "engine without payload stops");
+    expect(preparing->status().error == "RTC join payload deadline expired" &&
+           f.shared->records->created == 1 && f.shared->records->stopped == 1 && f.empty(),
+           "missing offer never issues join or leave");
+}
+
+void groupRtc()
+{
+    Fixture f;
+    auto group = f.open(Entry::Join, 9);
+    auto group_info = std::make_shared<RtcUpdate>();
+    group_info->group = {9, true, true, false, false, false, false, {}};
+    f.reply(f.take(Op::GetGroup), {in::ReplyKind::Group, 0, {}, group_info});
+    const auto join = f.take(Op::Join);
+    expect(join.request.audio == 77 && join.request.payload == "local-offer", "native engine offer sent");
+    f.reply(join, {in::ReplyKind::Text, 0, "remote-answer"});
+    f.reply(f.take(Op::LoadParticipants), {in::ReplyKind::Ok});
+    eventually([&] { return group->status().was_ready; }, "group RTC activation");
+    f.member(22, "camera");
+    eventually([&] { return group->remoteTracks().size() == 1; }, "camera added while media worker active");
+    auto original = group->remoteTracks().front().track;
+    expect(f.controller->subscription(group, original, VideoSubscription::Quality::Full), "ADD");
+    eventually([&] { return group->remoteTracks().front().applied.has_value(); }, "ADD applied");
+    const auto initial = group->remoteTracks().front().applied_revision;
+    const auto &records = f.shared->records;
+    records->defer_subscription = true;
+    auto acknowledge = [&] {
+        auto release = [&]() -> std::function<void()> {
+            std::lock_guard lock(records->mutex);
+            return std::exchange(records->pending_subscription, {});
+        };
+        std::function<void()> completion;
+        eventually([&] {
+            if (!completion) completion = release();
+            return bool(completion);
+        }, "engine acknowledgement posted");
+        completion();
+    };
+    expect(f.controller->subscription(group, original, std::nullopt), "DROP");
+    eventually([&] {
+        const auto track = group->remoteTracks().front();
+        return !track.desired && track.subscription_pending && track.applied &&
+            track.applied_revision == initial;
+    }, "DROP desire changes while applied state stays active");
+    acknowledge();
+    eventually([&] {
+        const auto track = group->remoteTracks().front();
+        return !track.desired && !track.subscription_pending && !track.applied &&
+            track.applied_revision > initial;
+    }, "DROP acknowledged");
+    const auto dropped = group->remoteTracks().front().applied_revision;
+    expect(f.controller->subscription(group, original, VideoSubscription::Quality::Full), "second ADD");
+    eventually([&] {
+        const auto track = group->remoteTracks().front();
+        return track.desired && track.subscription_pending && !track.applied &&
+            track.applied_revision == dropped;
+    }, "ADD desire changes before acknowledgement");
+    acknowledge();
+    eventually([&] {
+        const auto track = group->remoteTracks().front();
+        return track.desired && !track.subscription_pending && track.applied &&
+            track.applied_revision > dropped;
+    }, "ADD acknowledged");
+    records->defer_subscription = false;
+    f.member(33, "camera");
+    eventually([&] { return group->remoteTracks().empty(); }, "duplicate endpoint retires ambiguous mapping");
+    f.member(33, "camera", false);
+    eventually([&] { return group->remoteTracks().size() == 1; }, "unambiguous mapping restored");
+    expect(group->remoteTracks().front().track != original, "retired camera never revived");
+    f.member(22, "camera", false);
+    eventually([&] { return group->remoteTracks().empty(); }, "participant leave retires camera");
+    f.member(22, "new-camera");
+    eventually([&] { return group->remoteTracks().size() == 1; }, "rejoin with fresh track");
+    expect(f.controller->close(group), "group leave admitted");
+    f.reply(f.take(Op::Leave), {in::ReplyKind::Ok});
+    eventually([&] { return group->drained(); }, "group leave, engine stopped and drained");
+    expect(f.empty(), "no administrative end");
+}
+} // namespace
+
+bool rtcControlledSmoke()
+{
+    privateOutgoing();
+    privateSignalingBurst();
+    privateIncoming();
+    timedCreate();
+    timedGroupPreparation();
+    groupRtc();
+    return true;
+}
+} // namespace tdlua::media

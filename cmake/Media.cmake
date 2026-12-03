@@ -1,6 +1,36 @@
 # SPDX-License-Identifier: BSD-3-Clause
-# This source set is the audio-device boundary used by the pinned tgcalls
-# engine. I2 also uses the tg_owt video source/sink API directly.
+# Desktop's Linux tgcalls source set, qualified against the pinned tg_owt SDK.
+function(tdlua_add_tgcalls)
+    find_package(OpenSSL REQUIRED)
+    find_package(ZLIB REQUIRED)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(TDLUA_RTC_AV REQUIRED IMPORTED_TARGET
+        libavcodec libavformat libavutil libswresample)
+    find_library(TDLUA_RNNOISE_LIBRARY NAMES rnnoise REQUIRED)
+    find_path(TDLUA_RNNOISE_INCLUDE_DIR NAMES rnnoise.h REQUIRED)
+
+    file(GLOB_RECURSE sources CONFIGURE_DEPENDS
+        "${TDLUA_TGCALLS_SOURCE_DIR}/tgcalls/*.cpp")
+    list(FILTER sources EXCLUDE REGEX
+        "/platform/(android|darwin|uwp|fake)/|/v2_4_0_0/|/v2wasm/|/reference/")
+    list(FILTER sources EXCLUDE REGEX
+        "(Test|FakeVideoTrackSource|ThreadLocalObject|GroupInstanceReferenceImpl|InstanceV2CompatImpl|SignalingTranslator|DesktopInterface)[.]cpp$")
+    add_library(tdlua_tgcalls STATIC ${sources})
+    set_target_properties(tdlua_tgcalls PROPERTIES
+        POSITION_INDEPENDENT_CODE ON CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON)
+    target_compile_features(tdlua_tgcalls PUBLIC cxx_std_20)
+    target_compile_definitions(tdlua_tgcalls PUBLIC
+        TGCALLS_USE_STD_OPTIONAL ABSL_ALLOCATOR_NOTHROW=1 HAVE_SCTP)
+    target_compile_options(tdlua_tgcalls PRIVATE -Wno-deprecated-declarations)
+    target_include_directories(tdlua_tgcalls SYSTEM PUBLIC
+        "${TDLUA_TGCALLS_SOURCE_DIR}" "${TDLUA_TGCALLS_SOURCE_DIR}/tgcalls"
+        "${TDLUA_RNNOISE_INCLUDE_DIR}")
+    target_link_libraries(tdlua_tgcalls PUBLIC tg_owt::tg_owt PRIVATE
+        OpenSSL::SSL OpenSSL::Crypto PkgConfig::TDLUA_RTC_AV
+        "${TDLUA_RNNOISE_LIBRARY}" ZLIB::ZLIB Threads::Threads ${CMAKE_DL_LIBS})
+endfunction()
+
 function(tdlua_add_media target)
     if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
         message(FATAL_ERROR "TDLua media I/O is currently qualified on Linux")
@@ -38,28 +68,25 @@ function(tdlua_add_media target)
     if(NOT TARGET tg_owt::tg_owt)
         message(FATAL_ERROR "Install the pinned tg_owt PIC build before configuring media")
     endif()
-    add_library(tdlua_tgcalls_adm STATIC
-        "${TDLUA_TGCALLS_SOURCE_DIR}/tgcalls/FakeAudioDeviceModule.cpp")
-    set_target_properties(tdlua_tgcalls_adm PROPERTIES
-        POSITION_INDEPENDENT_CODE ON CXX_VISIBILITY_PRESET hidden
-        VISIBILITY_INLINES_HIDDEN ON)
-    target_compile_features(tdlua_tgcalls_adm PRIVATE cxx_std_20)
-    target_link_libraries(tdlua_tgcalls_adm PUBLIC tg_owt::tg_owt)
-    target_include_directories(tdlua_tgcalls_adm SYSTEM PUBLIC "${TDLUA_TGCALLS_SOURCE_DIR}")
+    tdlua_add_tgcalls()
 
     target_sources(${target} PRIVATE
-        src/media/runtime.cpp src/media/file_io.cpp src/media/binding.cpp src/media/tgcalls.cpp)
+        src/media/runtime.cpp src/media/file_io.cpp src/media/binding.cpp src/media/tgcalls.cpp
+        src/media/rtc_engine.cpp src/media/rtc_controller.cpp)
+    if(TDLUA_BUILD_TESTS)
+        target_sources(${target} PRIVATE tests/rtc_controller_test.cpp)
+    endif()
     target_compile_features(${target} PRIVATE cxx_std_20)
     target_compile_definitions(${target} PUBLIC TDLUA_MEDIA_ENABLED)
-    target_link_libraries(${target} PRIVATE tdlua_tgcalls_adm)
+    target_link_libraries(${target} PRIVATE tdlua_tgcalls)
     # The pinned SDK advertises its full RTC/Broadcast dependency graph.
     # This profile links only the dependencies used by its source set.
     target_link_options(${target} PRIVATE
         "LINKER:--as-needed"
-        "LINKER:--exclude-libs,libtdlua_tgcalls_adm.a:libtg_owt.a"
+        "LINKER:--exclude-libs,libtdlua_tgcalls.a:libtg_owt.a"
         "LINKER:-Map,${CMAKE_CURRENT_BINARY_DIR}/tdlua-media.map")
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-        set_source_files_properties(src/media/tgcalls.cpp PROPERTIES COMPILE_OPTIONS
+        set_source_files_properties(src/media/tgcalls.cpp src/media/rtc_engine.cpp src/media/rtc_controller.cpp PROPERTIES COMPILE_OPTIONS
             "-fvisibility=hidden;-fvisibility-inlines-hidden;-fno-sanitize=vptr")
     endif()
 endfunction()

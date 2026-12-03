@@ -20,10 +20,11 @@
 #include <utility>
 
 namespace tdlua {
+namespace media { struct RtcUpdate; struct RtcRequest; }
 namespace internal {
 
 enum class Lane { Control, Crypto, Broadcast };
-enum class UpdateKind { Authorization, Option, Call, GroupCall };
+enum class UpdateKind { Authorization, Option, Call, GroupCall, CallSignal, GroupParticipant };
 
 // Small typed projection. A backend can read its own object without copying it
 // into the public mailbox or serializing it for the other backend.
@@ -35,14 +36,16 @@ struct Update {
     std::chrono::steady_clock::time_point received;
     std::chrono::steady_clock::time_point queued;
     std::chrono::steady_clock::time_point dispatched;
+    std::shared_ptr<const media::RtcUpdate> rtc;
 };
 
 struct GetOption { std::string name; };
-enum class ReplyKind { Error, Text, Integer, Boolean, Empty, Unsupported, Oversize };
+enum class ReplyKind { Error, Text, Integer, Boolean, Empty, Unsupported, Oversize, Ok, CallId, Group };
 struct Reply {
     ReplyKind kind = ReplyKind::Unsupported;
     std::int64_t number = 0;
     std::string text;
+    std::shared_ptr<const media::RtcUpdate> rtc;
 };
 
 enum class Outcome { Pending, Completed, Timeout, Revoked, Rejected, Ambiguous };
@@ -174,6 +177,7 @@ public:
         unsigned interests = 0;
         Observer observe;
         std::function<void(LocalState)> on_close;
+        std::function<void()> on_settled;
         std::array<Limits, 3> lanes{{Limits(16, 128 * 1024), Limits(32, 512 * 1024),
                                     Limits(8, 2 * 1024 * 1024)}};
         std::size_t update_capacity = 32;
@@ -278,6 +282,14 @@ public:
         return waiter;
     }
 
+    bool hasPending(const Resource &resource) const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto &entry : pending_)
+            if (entry.second.resource == resource) return true;
+        return false;
+    }
+
     bool pending(std::uint64_t id) const
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -298,7 +310,7 @@ public:
 
     void settle(std::uint64_t id, Outcome outcome, Reply reply = {}) noexcept
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::unique_lock<std::mutex> lock(mutex_);
         auto it = pending_.find(id);
         if (it == pending_.end()) return;
         auto &pending = it->second;
@@ -311,6 +323,10 @@ public:
         if (!pending.queued) release(pending.lane, pending.bytes);
         pending_.erase(it);
         refreshDemand();
+        lock.unlock();
+        if (options_.on_settled) {
+            try { options_.on_settled(); } catch (...) {}
+        }
     }
 
     void revoke(const Resource &resource) noexcept
@@ -318,6 +334,11 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         if (!valid(resource)) return;
         resource->revoked_ = true;
+        for (auto it = timed_.begin(); it != timed_.end();) {
+            if (it->second.resource == resource) it = timed_.erase(it);
+            else ++it;
+        }
+        changed_.notify_one();
         for (auto &item : pending_)
             if (item.second.resource == resource)
                 item.second.waiter->finish(Outcome::Revoked);
@@ -330,6 +351,18 @@ public:
         work_.emplace_back(resource, std::move(callback));
         ++updates_;
         high_water_ = (std::max)(high_water_, work_.size());
+        changed_.notify_one();
+        return true;
+    }
+
+    // One bounded deadline queue on the same actor. A deadline schedules
+    // work but never terminalizes a transport request.
+    bool postAt(const Resource &resource, Waiter::Clock::time_point deadline,
+                std::function<void()> callback)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!callback || !valid(resource) || timed_.size() == 16) return false;
+        timed_.emplace(deadline, Work(resource, std::move(callback)));
         changed_.notify_one();
         return true;
     }
@@ -472,6 +505,7 @@ private:
     {
         const bool changed = state_ == LocalState::Open;
         if (state_ == LocalState::Open) state_ = reason;
+        timed_.clear();
         for (auto &item : pending_) {
             auto &pending = item.second;
             pending.waiter->finish(Outcome::Revoked);
@@ -497,8 +531,15 @@ private:
         auto on_close = std::move(options_.on_close);
         std::unique_lock<std::mutex> lock(mutex_);
         while (true) {
-            changed_.wait(lock, [this] { return state_ != LocalState::Open || !work_.empty(); });
-            if (work_.empty()) {
+            while (state_ == LocalState::Open && work_.empty()) {
+                if (timed_.empty()) changed_.wait(lock);
+                else {
+                    const auto deadline = timed_.begin()->first;
+                    if (deadline <= Waiter::Clock::now()) break;
+                    changed_.wait_until(lock, deadline);
+                }
+            }
+            if (work_.empty() && timed_.empty()) {
                 const LocalState state = state_;
                 lock.unlock();
                 observe = {};
@@ -512,12 +553,14 @@ private:
                 worker_exited_ = true;
                 return;
             }
-            Work work(std::move(work_.front()));
-            work_.pop_front();
+            const bool timer = !timed_.empty() && timed_.begin()->first <= Waiter::Clock::now();
+            Work work(timer ? std::move(timed_.begin()->second) : std::move(work_.front()));
+            if (timer) timed_.erase(timed_.begin());
+            else work_.pop_front();
             const bool update = work.is_update && !work.command;
             const bool deliver = state_ == LocalState::Open &&
                 (update || valid(work.resource));
-            if (work.is_update) --updates_;
+            if (work.is_update && !timer) --updates_;
             lock.unlock();
             if (deliver) {
                 try {
@@ -556,6 +599,7 @@ private:
     std::condition_variable changed_;
     std::map<std::uint64_t, Pending> pending_;
     std::list<Work> work_;
+    std::multimap<Waiter::Clock::time_point, Work> timed_;
     std::array<Limits, 3> used_;
     Limits in_flight_;
     std::size_t updates_ = 0, high_water_ = 0;

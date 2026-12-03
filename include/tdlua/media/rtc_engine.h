@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: BSD-3-Clause
+#pragma once
+
+#include "tdlua/media/rtc_types.h"
+#include <functional>
+#include <memory>
+#include <vector>
+
+namespace tdlua::media {
+
+class Track;
+
+struct RtcTracks {
+    std::shared_ptr<Track> audio_tx, audio_rx, video_tx, video_rx;
+};
+
+enum class Connection { Connecting, Connected, Reconnecting, Failed };
+
+struct RtcCallbacks {
+    std::function<void(Connection)> connection;
+    std::function<void(std::string)> signal;
+};
+
+struct VideoSubscription {
+    enum class Quality { Thumbnail, Medium, Full };
+    Participant participant;
+    Quality max_quality = Quality::Full;
+    std::shared_ptr<Track> track;
+};
+
+class RtcEngine {
+public:
+    virtual ~RtcEngine() = default;
+    virtual void signal(std::string data) = 0;
+    virtual void setMuted(bool muted) = 0;
+    virtual void joinPayload(std::function<void(std::uint32_t, std::string)> reply) = 0;
+    virtual bool applyJoin(std::string reply) = 0;
+    virtual void participants(std::vector<Participant> present) = 0;
+    virtual void subscribe(std::vector<VideoSubscription> wanted, std::function<void()> applied = {}) = 0;
+    // Called after logical invalidation, on a dedicated teardown thread.
+    virtual void stop() = 0;
+};
+
+Protocol privateProtocol();
+std::unique_ptr<RtcEngine> startPrivate(const CallSnapshot &call, const RtcTracks &tracks,
+                                       RtcCallbacks callbacks);
+std::unique_ptr<RtcEngine> prepareGroup(const RtcTracks &tracks, RtcCallbacks callbacks, bool muted);
+bool rtcFactorySmoke();
+
+} // namespace tdlua::media

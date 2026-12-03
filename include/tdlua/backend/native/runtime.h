@@ -41,6 +41,12 @@ public:
     using Engine = tdlua::receiver::Runtime<NativeResponse>;
     using Box = Engine::Box;
     std::uint64_t attachVm();
+#ifdef TDLUA_MEDIA_ENABLED
+    std::shared_ptr<tdlua::internal::Waiter> sendRtc(
+        int client, const std::shared_ptr<tdlua::internal::Route> &route,
+        const tdlua::internal::Route::Resource &resource, const tdlua::media::RtcRequest &request,
+        std::size_t limit, tdlua::internal::Route::Continuation continuation);
+#endif
     std::shared_ptr<tdlua::internal::Waiter> sendInternal(
         int client, const std::shared_ptr<tdlua::internal::Route> &route,
         const tdlua::internal::Route::Resource &resource, tdlua::internal::Lane lane,
@@ -55,6 +61,7 @@ public:
     NativeResponse receive(td::ClientManager::ClientId client_id, double timeout);
     td::td_api::object_ptr<td::td_api::Object> execute(
         td::td_api::object_ptr<td::td_api::Function> request);
+    bool scheduleDisposal(td::ClientManager::ClientId client, std::uint64_t request_id);
     bool retireReserved(td::ClientManager::ClientId client);
     void rejectShutdown(td::ClientManager::ClientId client);
     bool shutdownPending(td::ClientManager::ClientId client) const

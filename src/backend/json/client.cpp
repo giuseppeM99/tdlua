@@ -356,9 +356,11 @@ int TDLua::pushMedia(lua_State *L)
             hub->ringClient(id);
         };
         auto context = tdlua::media::createBinding(lua_, dispatcher_.core(), wake);
-        auto stop = tdlua::media::nativeStop(context);
-        tdlua::internal::Route::Options options;
-        options.on_close = [stop](tdlua::internal::LocalState) { stop(); };
+        auto options = tdlua::media::rtcRouteOptions(context,
+            [id = client_id, &runtime](const auto &route, const auto &scope, const auto &request,
+                                      auto limit, auto continuation) {
+                return runtime.sendRtc(id, route, scope, request, limit, std::move(continuation));
+            });
         auto route = runtime.engine().attachInternal(client_id, owner_, std::move(options));
         if (!route) {
             lua_pushnil(L);
@@ -414,6 +416,14 @@ nlohmann::json TDLua::receiveBackend(const double timeout)
     }
 }
 
+#ifdef TDLUA_MEDIA_ENABLED
+void TDLua::closeMediaBeforeTransport()
+{
+    if (!closed() && !shutdown_request_sent_)
+        tdlua::media::closeBeforeTransport(media_);
+}
+#endif
+
 void TDLua::closeInternal()
 {
 #ifdef TDLUA_MEDIA_ENABLED
@@ -442,8 +452,7 @@ void TDLua::closeInternal()
             fallback_sent = true;
             shutdown_request_sent_ = true;
             state = ClientState::Closing;
-            JsonRuntime::instance().send(client_id,
-                                         nlohmann::json{{"@type", "close"}});
+            JsonRuntime::instance().scheduleDisposal(client_id);
         }
 
         bool timed_out = false;
@@ -463,7 +472,7 @@ void TDLua::closeInternal()
                 if (!closed() && !shutdown_request_sent_ && !fallback_sent) {
                     fallback_sent = true;
                     shutdown_request_sent_ = true;
-                    JsonRuntime::instance().send(client_id, {{"@type", "close"}});
+                    JsonRuntime::instance().scheduleDisposal(client_id);
                 }
             }
         }

@@ -34,6 +34,10 @@ NativeResponse &NativeResponse::operator=(NativeResponse &&other) noexcept
     return *this;
 }
 
+#ifdef TDLUA_MEDIA_ENABLED
+#include "rtc.h"
+#endif
+
 namespace {
 namespace in = tdlua::internal;
 namespace api = td::td_api;
@@ -114,6 +118,11 @@ class NativeSource final : public tdlua::receiver::Source<NativeResponse>,
             const auto &call = static_cast<const api::updateCall &>(object).call_;
             if (!route.wants(update.kind) || !call || call->id_ <= 0) return false;
             update.local_id = call->id_;
+#ifdef TDLUA_MEDIA_ENABLED
+            auto projected = std::make_shared<tdlua::media::RtcUpdate>();
+            projected->call = tdlua::media::native_rtc::call(*call);
+            update.rtc = std::move(projected);
+#endif
             return true;
         }
         case api::updateGroupCall::ID: {
@@ -121,8 +130,35 @@ class NativeSource final : public tdlua::receiver::Source<NativeResponse>,
             const auto &call = static_cast<const api::updateGroupCall &>(object).group_call_;
             if (!route.wants(update.kind) || !call || call->id_ <= 0) return false;
             update.local_id = call->id_;
+#ifdef TDLUA_MEDIA_ENABLED
+            auto projected = std::make_shared<tdlua::media::RtcUpdate>();
+            projected->group = tdlua::media::native_rtc::group(*call);
+            update.rtc = std::move(projected);
+#endif
             return true;
         }
+#ifdef TDLUA_MEDIA_ENABLED
+        case api::updateNewCallSignalingData::ID: {
+            update.kind = in::UpdateKind::CallSignal;
+            const auto &record = static_cast<const api::updateNewCallSignalingData &>(object);
+            if (!route.wants(update.kind) || record.call_id_ <= 0) return false;
+            update.local_id = record.call_id_;
+            auto projected = std::make_shared<tdlua::media::RtcUpdate>();
+            projected->signal = tdlua::media::native_rtc::bounded(record.data_, tdlua::media::max_signal);
+            update.rtc = std::move(projected);
+            return true;
+        }
+        case api::updateGroupCallParticipant::ID: {
+            update.kind = in::UpdateKind::GroupParticipant;
+            const auto &record = static_cast<const api::updateGroupCallParticipant &>(object);
+            if (!route.wants(update.kind) || record.group_call_id_ <= 0 || !record.participant_) return false;
+            update.local_id = record.group_call_id_;
+            auto projected = std::make_shared<tdlua::media::RtcUpdate>();
+            projected->participant = tdlua::media::native_rtc::participant(*record.participant_);
+            update.rtc = std::move(projected);
+            return true;
+        }
+#endif
         default:
             return false;
         }
@@ -156,6 +192,26 @@ class NativeSource final : public tdlua::receiver::Source<NativeResponse>,
         case api::optionValueEmpty::ID:
             reply.kind = in::ReplyKind::Empty;
             break;
+#ifdef TDLUA_MEDIA_ENABLED
+        case api::ok::ID:
+            reply.kind = in::ReplyKind::Ok;
+            break;
+        case api::callId::ID:
+            reply.kind = in::ReplyKind::CallId;
+            reply.number = static_cast<const api::callId &>(object).id_;
+            break;
+        case api::text::ID:
+            reply.kind = in::ReplyKind::Text;
+            copyText(static_cast<const api::text &>(object).text_, limit, reply);
+            break;
+        case api::groupCall::ID: {
+            auto projected = std::make_shared<tdlua::media::RtcUpdate>();
+            projected->group = tdlua::media::native_rtc::group(static_cast<const api::groupCall &>(object));
+            reply.kind = in::ReplyKind::Group;
+            reply.rtc = std::move(projected);
+            break;
+        }
+#endif
         }
         return reply;
     }
@@ -390,6 +446,21 @@ std::shared_ptr<in::Waiter> NativeRuntime::sendInternal(
         });
 }
 
+#ifdef TDLUA_MEDIA_ENABLED
+std::shared_ptr<in::Waiter> NativeRuntime::sendRtc(
+    int client, const std::shared_ptr<in::Route> &route, const in::Route::Resource &resource,
+    const tdlua::media::RtcRequest &request, std::size_t limit, in::Route::Continuation continuation)
+{
+    return engine_.sendInternal(*lifecycle_, client, route, resource, in::Lane::Control,
+        {request.charge(), limit}, std::move(continuation), [&](std::uint64_t id) {
+            auto function = tdlua::media::native_rtc::request(request);
+            return [this, client, id, function = std::move(function)]() mutable {
+                manager_->send(client, id, std::move(function));
+            };
+        });
+}
+#endif
+
 NativeResponse NativeRuntime::receive(td::ClientManager::ClientId id, double timeout)
 {
     std::shared_ptr<Box> box;
@@ -413,6 +484,12 @@ NativeRuntime::execute(td::td_api::object_ptr<td::td_api::Function> request)
 {
     engine_.checkHealthy();
     return td::ClientManager::execute(std::move(request));
+}
+bool NativeRuntime::scheduleDisposal(td::ClientManager::ClientId client, std::uint64_t request_id)
+{
+    return engine_.scheduleDisposal(client, [this, client, request_id] {
+        send(client, request_id, td::td_api::make_object<td::td_api::close>());
+    });
 }
 bool NativeRuntime::retireReserved(td::ClientManager::ClientId client)
 {
@@ -512,6 +589,18 @@ extern "C" void tdlua_native_test_inject(int client, int value, int terminal)
     }
     NativeRuntime::instance().injectReceivedForTesting(client, std::move(object));
 }
+#ifdef TDLUA_MEDIA_ENABLED
+extern "C" void tdlua_native_test_inject_rtc_call(int client, int call, int terminal)
+{
+    api::object_ptr<api::CallState> state;
+    if (terminal) state = api::make_object<api::callStateError>(api::make_object<api::error>(400, "synthetic terminal"));
+    else state = api::make_object<api::callStatePending>(false, true);
+    auto value = api::make_object<api::call>(call, 0, 789, false, false, std::move(state));
+    NativeRuntime::instance().injectReceivedForTesting(client,
+        api::make_object<api::updateCall>(std::move(value)));
+}
+#endif
+
 extern "C" void tdlua_native_test_inject_call(int client, int local_id)
 {
     auto call = api::make_object<api::call>();

@@ -341,9 +341,11 @@ int NativeTDLua::pushMedia(lua_State *L)
             hub->ringClient(id);
         };
         auto context = tdlua::media::createBinding(lua_, dispatcher_.core(), wake);
-        auto stop = tdlua::media::nativeStop(context);
-        tdlua::internal::Route::Options options;
-        options.on_close = [stop](tdlua::internal::LocalState) { stop(); };
+        auto options = tdlua::media::rtcRouteOptions(context,
+            [id = client_id_, &runtime](const auto &route, const auto &scope, const auto &request,
+                                      auto limit, auto continuation) {
+                return runtime.sendRtc(id, route, scope, request, limit, std::move(continuation));
+            });
         auto route = runtime.engine().attachInternal(client_id_, owner_, std::move(options));
         if (!route) {
             lua_pushnil(L);
@@ -543,6 +545,14 @@ void NativeTDLua::finishTerminalCleanup()
     cleanup_complete_ = true;
 }
 
+#ifdef TDLUA_MEDIA_ENABLED
+void NativeTDLua::closeMediaBeforeTransport()
+{
+    if (!closed() && !shutdown_request_sent_)
+        tdlua::media::closeBeforeTransport(media_);
+}
+#endif
+
 void NativeTDLua::closeInternal()
 {
 #ifdef TDLUA_MEDIA_ENABLED
@@ -575,8 +585,7 @@ void NativeTDLua::closeInternal()
             closing_ = true;
             // ClientManager reserves request ID zero for updates. Disposal
             // needs an ID, but creates no application router state.
-            NativeRuntime::instance().send(
-                client_id_, dispatcher_.nextRequestId(), td::td_api::make_object<td::td_api::close>());
+            NativeRuntime::instance().scheduleDisposal(client_id_, dispatcher_.nextRequestId());
         }
         bool timed_out = false;
         const auto started = std::chrono::steady_clock::now();
@@ -597,8 +606,7 @@ void NativeTDLua::closeInternal()
             if (!closed_ && !shutdown_request_sent_ && !fallback_sent) {
                 fallback_sent = true;
                 shutdown_request_sent_ = true;
-                NativeRuntime::instance().send(
-                    client_id_, dispatcher_.nextRequestId(), td::td_api::make_object<td::td_api::close>());
+                NativeRuntime::instance().scheduleDisposal(client_id_, dispatcher_.nextRequestId());
             }
         }
         NativeRuntime::instance().forget(client_id_, timed_out);

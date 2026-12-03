@@ -8,6 +8,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -37,7 +38,7 @@ struct Options {
     Context context = Context::Callback;
     Policy policy = Policy::Live;
     std::string path;
-    bool loop = false, follow_symlinks = false, fixed = false;
+    bool loop = false, follow_symlinks = false, fixed = false, dynamic_video = false;
     unsigned target = 0;
     unsigned capacity = 0;
 };
@@ -65,6 +66,8 @@ struct Frame {
     std::size_t bytes = 0;
     std::size_t charged = 0;
     std::uint64_t sequence = 0;
+    std::optional<Format> video_format;
+    unsigned rotation = 0;
     Clock::time_point timestamp;
     Clock::time_point enqueued;
     ~Frame();
@@ -95,9 +98,11 @@ public:
     void eof();
     bool canProduce() const;
     FramePtr reserve(std::size_t bytes, bool realtime = false);
+    FramePtr reserveVideo(const Format &format, unsigned rotation);
     bool push(FramePtr frame, bool realtime = false);
     FramePtr pull(bool realtime = false);
     void underrun() noexcept;
+    void noteAttachmentContention(std::uint32_t count) noexcept;
     bool deliverable(Clock::time_point now) const;
     bool beginCallback(Clock::time_point now);
     void finishCallback(bool wait, Clock::time_point now);
@@ -109,6 +114,7 @@ public:
 
 private:
     friend class Session;
+    friend class Track;
     void failLocked(const char *error);
     void noteIngressLoss(std::size_t bytes) noexcept;
     void settleIngressLoss();
@@ -123,7 +129,7 @@ private:
     Stats stats_;
     std::atomic<std::uint64_t> lost_lock_{0}, underruns_{0};
     std::atomic<std::uint64_t> rejected_{0}, rejected_bytes_{0};
-    std::atomic<bool> failed_ingress_{false};
+    std::atomic<bool> failed_ingress_{false}, format_mismatch_{false}, attachment_failed_{false};
     std::uint64_t sequence_ = 0, last_consumed_ = 0;
     std::uint64_t units_ = 0;
     Clock::time_point last_completed_{};
@@ -143,12 +149,27 @@ public:
     const Direction direction;
     bool attach(const std::shared_ptr<Endpoint> &next, const std::shared_ptr<Budget> &budget);
     std::shared_ptr<Endpoint> endpoint() const;
-    std::shared_ptr<Endpoint> tryEndpoint() const;
+    struct Access {
+        enum class Status { Attached, Absent, Contended };
+        Status status;
+        std::shared_ptr<Endpoint> value;
+    };
+    Access tryEndpoint() const;
+    void settleContention();
+    std::uint64_t attachmentContention() const noexcept { return attachment_contention_.load(); }
     void close();
     void retainAdapter();
     void releaseAdapter() noexcept;
     bool drained() const;
+    void observeVideoFormat(const Format &format, unsigned rotation) noexcept;
+    std::uint64_t observedFrames() const noexcept { return observed_frames_.load(); }
+    std::pair<Format, unsigned> observedFormat() const;
 private:
+#ifdef TDLUA_TESTING
+    friend struct TrackTestProbe;
+#endif
+    std::atomic<std::uint64_t> observed_video_{0}, observed_frames_{0};
+    mutable std::atomic<std::uint64_t> attachment_contention_{0}, missed_{0};
     const std::function<void()> wake_;
     mutable std::mutex mutex_;
     unsigned adapters_ = 0;
@@ -173,6 +194,7 @@ public:
     Pair add(Format format);
     std::shared_ptr<Track> add(Format format, Direction direction);
     std::vector<Pair> tracks() const;
+    bool retire(const std::shared_ptr<Track> &track);
     bool start();
     void stop() noexcept;
     bool stopping() const noexcept { return stop_.load(); }
@@ -185,6 +207,7 @@ private:
     const Driver driver_;
     mutable std::mutex mutex_;
     std::vector<Pair> tracks_;
+    std::vector<std::shared_ptr<Track>> retired_;
     std::atomic<bool> stop_{false}, drained_{true};
     bool started_ = false;
 };

@@ -154,6 +154,9 @@ public:
 
     // GC fallback: bounded, callback-free teardown using the existing receiver.
     void closeInternal();
+#ifdef TDLUA_MEDIA_ENABLED
+    void closeMediaBeforeTransport();
+#endif
     void finishTerminalCleanup();
     void observeShutdownResponse(const nlohmann::json &response);
 
