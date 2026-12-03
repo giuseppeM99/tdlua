@@ -290,10 +290,12 @@ end
 scenarios.K = function()
     for _, concurrent in ipairs({true,false}) do
         local c = client(); local started,finished = 0,0; local deps={}
+        local options
+        if not concurrent then options = {concurrent=false} end
         c:on('updateNewMessage',function()
             started=started+1; local f = c:getMe(); deps[#deps+1] = f
             assert(P.ownership()); f:wait(); finished=finished+1
-        end,{concurrent=concurrent})
+        end, options)
         P.update(c,'updateNewMessage',1); c:receive(0)
         assert(started == 1 and finished == 0 and P.counts().waiters == 1)
         P.update(c,'updateNewMessage',2); c:receive(0)

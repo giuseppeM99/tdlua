@@ -1068,7 +1068,7 @@ private:
             // unchanged.
             event_states_.push_back(state);
         } else {
-            state->request_id = next_++;
+            state->request_id = nextRequestId();
             try {
                 pending_[state->request_id] = state;
                 live_states_[state->request_id] = state;
@@ -2361,7 +2361,12 @@ public:
         }
     }
     bool hasPump() const { return pump_ || managed_pump_; }
-    std::uint64_t nextRequestId() { return next_++; }
+    std::uint64_t nextRequestId()
+    {
+        if (internal::isInternalId(next_))
+            throw std::overflow_error("tdlua: public request ID exhausted");
+        return next_++;
+    }
     void observeRequestId(std::uint64_t id)
     {
         if (id >= next_) next_ = id == UINT64_MAX ? id : id + 1;

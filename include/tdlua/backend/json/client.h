@@ -61,6 +61,7 @@ private:
     LuaDispatcher dispatcher_;
     lua_State *lua_ = nullptr;
     std::uint64_t owner_ = 0;
+    std::shared_ptr<tdlua::internal::OwnerObserver> internal_observer_;
     tdlua::Transport<nlohmann::json, nlohmann::json> injected_transport_ = {nullptr, nullptr};
 #ifdef TDLUA_TESTING
     std::size_t test_generic_interest_depth_ = 0;
@@ -137,6 +138,9 @@ public:
     std::shared_ptr<tdlua::receiver::GenericTicket> takeReceiveTicket() noexcept
     { return std::move(receive_ticket_); }
     void releaseReceivedTicket() noexcept { receive_ticket_.reset(); }
+    bool setInternalStateObserver(
+        std::shared_ptr<tdlua::internal::Route> route,
+        tdlua::internal::OwnerObserver::Callback callback);
     void drainPump();
 
     // GC fallback: bounded, callback-free teardown using the existing receiver.

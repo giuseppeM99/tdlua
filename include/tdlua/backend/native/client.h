@@ -54,6 +54,9 @@ public:
     tdlua::RouteKind dispatchPumpItem(PumpValue &response,
                                       bool discard_unobserved_raw);
     void preservePumpItem(PumpValue &response);
+    bool setInternalStateObserver(
+        std::shared_ptr<tdlua::internal::Route> route,
+        tdlua::internal::OwnerObserver::Callback callback);
     void drainPump();
     using Transport = tdlua::Transport<td::td_api::object_ptr<td::td_api::Function>, NativeResponse>;
     Transport transport();
@@ -103,6 +106,7 @@ public:
 private:
     lua_State *lua_;
     std::uint64_t owner_ = 0;
+    std::shared_ptr<tdlua::internal::OwnerObserver> internal_observer_;
     td::ClientManager::ClientId client_id_;
     std::deque<NativeResponse> updates_;
     bool ready_;

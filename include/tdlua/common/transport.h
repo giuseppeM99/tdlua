@@ -5,7 +5,12 @@
 #include <utility>
 
 namespace tdlua {
-enum class ResponseClass { GenericRaw, ManagedProtected, Lifecycle };
+namespace internal {
+constexpr std::uint64_t firstRequestId = std::uint64_t(1) << 63;
+inline bool isInternalId(std::uint64_t id) noexcept { return id >= firstRequestId; }
+}
+
+enum class ResponseClass { GenericRaw, ManagedProtected, Lifecycle, Internal };
 
 // A non-owning view of one backend. The operation table is static, so sending
 // a request does not allocate a type-erased callable.

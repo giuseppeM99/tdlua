@@ -1085,6 +1085,34 @@ if(TDLUA_BUILD_TESTS)
             COMMAND tdlua_backend_readiness_test)
         set_tests_properties(tdlua_backend_readiness PROPERTIES TIMEOUT 300)
 
+        add_executable(tdlua_internal_route_test tests/internal_route_test.cpp)
+        target_include_directories(tdlua_internal_route_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+        target_compile_features(tdlua_internal_route_test PRIVATE cxx_std_11)
+        target_link_libraries(tdlua_internal_route_test PRIVATE Threads::Threads)
+        tdlua_enable_sanitizers(tdlua_internal_route_test)
+        add_test(NAME tdlua_internal_route COMMAND tdlua_internal_route_test)
+        set_tests_properties(tdlua_internal_route PROPERTIES TIMEOUT 15)
+
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            add_executable(tdlua_internal_route_backend_test tests/internal_route_backend_test.cpp)
+            target_include_directories(tdlua_internal_route_backend_test PRIVATE
+                ${LUA_INCLUDE_DIRS} "${CMAKE_CURRENT_SOURCE_DIR}/include")
+            target_compile_definitions(tdlua_internal_route_backend_test PRIVATE TDLUA_TESTING)
+            if(_tdlua_backend STREQUAL "json")
+                target_compile_definitions(tdlua_internal_route_backend_test PRIVATE TDLUA_TEST_BACKEND_JSON)
+            else()
+                target_compile_features(tdlua_internal_route_backend_test PRIVATE cxx_std_23)
+                target_include_directories(tdlua_internal_route_backend_test PRIVATE
+                    "${TDLUA_NATIVE_GENERATED_DIR}" "${_tdlua_native_td_include_dirs}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/td")
+            endif()
+            target_link_libraries(tdlua_internal_route_backend_test PRIVATE
+                tdlua ${LUA_LIBRARIES} Threads::Threads)
+            tdlua_enable_sanitizers(tdlua_internal_route_backend_test)
+            add_test(NAME tdlua_internal_route_backend COMMAND tdlua_internal_route_backend_test)
+            set_tests_properties(tdlua_internal_route_backend PROPERTIES TIMEOUT 25)
+        endif()
+
         # Pure C test: it includes only the host header, Lua and the test-only
         # fake source hook, so it proves the ABI is usable without C++.
         add_executable(tdlua_readiness_c_abi_test tests/readiness_c_abi_test.c)

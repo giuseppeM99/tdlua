@@ -41,6 +41,11 @@ public:
     using Engine = tdlua::receiver::Runtime<NativeResponse>;
     using Box = Engine::Box;
     std::uint64_t attachVm();
+    std::shared_ptr<tdlua::internal::Waiter> sendInternal(
+        int client, const std::shared_ptr<tdlua::internal::Route> &route,
+        const tdlua::internal::Route::Resource &resource, tdlua::internal::Lane lane,
+        const tdlua::internal::GetOption &request, std::size_t reply_limit,
+        tdlua::internal::Route::Continuation continuation = {});
     void detachVm(std::uint64_t owner);
     td::ClientManager::ClientId create_client(std::uint64_t owner);
     void send(td::ClientManager::ClientId client_id,

@@ -323,6 +323,21 @@ void TDLua::preservePumpItem(PumpValue &value)
     updates.push_back(QueuedUpdate(value, true, false, std::move(pump_ticket_)));
 }
 
+bool TDLua::setInternalStateObserver(
+    std::shared_ptr<tdlua::internal::Route> route,
+    tdlua::internal::OwnerObserver::Callback callback)
+{
+    if (!callback) {
+        internal_observer_.reset();
+        return true;
+    }
+    if (!JsonRuntime::instance().engine().ownsInternal(client_id, owner_, route))
+        return false;
+    internal_observer_ = std::make_shared<tdlua::internal::OwnerObserver>(
+        std::move(route), std::move(callback));
+    return true;
+}
+
 void TDLua::drainPump()
 {
     ++drain_depth_;
@@ -333,6 +348,8 @@ void TDLua::drainPump()
             throw std::runtime_error("tdlua: injected drain failure");
         }
 #endif
+        if (auto observer = internal_observer_)
+            observer->dispatch();
         dispatcher_.drain();
     } catch (...) {
         --drain_depth_;

@@ -298,9 +298,7 @@ template <class Value> class ReadinessHub final : public ReadinessSink {
 
     static bool hasWork(const Box &box)
     {
-        return box.stats().depth != 0 ||
-               box.failure() != Failure::None ||
-               box.terminalState();
+        return box.hasWork();
     }
 
     mutable std::mutex mutex_;

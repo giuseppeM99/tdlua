@@ -35,6 +35,14 @@ NativeResponse &NativeResponse::operator=(NativeResponse &&other) noexcept
 }
 
 namespace {
+namespace in = tdlua::internal;
+namespace api = td::td_api;
+
+void copyText(const std::string &text, std::size_t limit, in::Reply &reply)
+{
+    if (text.size() <= limit) reply.text = text;
+    else reply.kind = in::ReplyKind::Oversize;
+}
 using Ledger = tdlua::receiver::FailureCleanup;
 using Envelope = tdlua::receiver::Envelope<NativeResponse>;
 #ifdef TDLUA_TESTING
@@ -86,6 +94,71 @@ class NativeSource final : public tdlua::receiver::Source<NativeResponse>,
         : manager_(std::move(manager)), ledger_(std::move(ledger))
     {
     }
+    bool projectUpdate(const Envelope &item, const in::Route &route,
+                       in::Update &update) const override
+    {
+        if (!item.value.object) return false;
+        const auto &object = *item.value.object;
+        switch (object.get_id()) {
+        case api::updateAuthorizationState::ID:
+            return route.wants(in::UpdateKind::Authorization);
+        case api::updateOption::ID: {
+            update.kind = in::UpdateKind::Option;
+            const auto &name = static_cast<const api::updateOption &>(object).name_;
+            if (!route.wants(update.kind) || name.size() > 256) return false;
+            update.name = name;
+            return true;
+        }
+        case api::updateCall::ID: {
+            update.kind = in::UpdateKind::Call;
+            const auto &call = static_cast<const api::updateCall &>(object).call_;
+            if (!route.wants(update.kind) || !call || call->id_ <= 0) return false;
+            update.local_id = call->id_;
+            return true;
+        }
+        case api::updateGroupCall::ID: {
+            update.kind = in::UpdateKind::GroupCall;
+            const auto &call = static_cast<const api::updateGroupCall &>(object).group_call_;
+            if (!route.wants(update.kind) || !call || call->id_ <= 0) return false;
+            update.local_id = call->id_;
+            return true;
+        }
+        default:
+            return false;
+        }
+    }
+
+    in::Reply projectReply(const Envelope &item, std::size_t limit) const override
+    {
+        in::Reply reply;
+        if (!item.value.object) return reply;
+        const auto &object = *item.value.object;
+        switch (object.get_id()) {
+        case api::error::ID: {
+            const auto &error = static_cast<const api::error &>(object);
+            reply.kind = in::ReplyKind::Error;
+            reply.number = error.code_;
+            copyText(error.message_, limit, reply);
+            break;
+        }
+        case api::optionValueString::ID:
+            reply.kind = in::ReplyKind::Text;
+            copyText(static_cast<const api::optionValueString &>(object).value_, limit, reply);
+            break;
+        case api::optionValueInteger::ID:
+            reply.kind = in::ReplyKind::Integer;
+            reply.number = static_cast<const api::optionValueInteger &>(object).value_;
+            break;
+        case api::optionValueBoolean::ID:
+            reply.kind = in::ReplyKind::Boolean;
+            reply.number = static_cast<const api::optionValueBoolean &>(object).value_;
+            break;
+        case api::optionValueEmpty::ID:
+            reply.kind = in::ReplyKind::Empty;
+            break;
+        }
+        return reply;
+    }
     NativeRuntime::Engine *engine = nullptr;
     void terminalPublished(int id) override
     {
@@ -113,7 +186,11 @@ class NativeSource final : public tdlua::receiver::Source<NativeResponse>,
                 item = std::move(injected_.front());
                 injected_.pop_front();
                 lock.unlock();
-                ledger_->observe(item.client, item.terminal);
+                if (engine && engine->capturesInternalTiming())
+                    item.backend_received = in::Waiter::Clock::now();
+                if (!in::isInternalId(item.request_id) ||
+                    (engine && engine->expectsInternalReply(item.client, item.request_id)))
+                    ledger_->observe(item.client, item.terminal);
                 return true;
             }
         }
@@ -127,6 +204,8 @@ class NativeSource final : public tdlua::receiver::Source<NativeResponse>,
         auto response = manager_->receive(timeout.count() / 1000.0);
         if (!response.object)
             return false;
+        if (engine && engine->capturesInternalTiming())
+            item.backend_received = in::Waiter::Clock::now();
         item.client = response.client_id;
         item.terminal = isTerminal(response);
         item.request_id = response.request_id;
@@ -135,7 +214,9 @@ class NativeSource final : public tdlua::receiver::Source<NativeResponse>,
                                            response.object->get_id());
         // This public terminal is synthesized after ClientManager retires its
         // actor/callback. Inspect scalars before the sole object_ptr move.
-        ledger_->observe(item.client, item.terminal);
+        if (!in::isInternalId(item.request_id) ||
+            (engine && engine->expectsInternalReply(item.client, item.request_id)))
+            ledger_->observe(item.client, item.terminal);
         item.value.client_id = response.client_id;
         item.value.request_id = response.request_id;
         item.value.object = std::move(response.object);
@@ -294,6 +375,21 @@ void NativeRuntime::send(td::ClientManager::ClientId id, td::ClientManager::Requ
     lifecycle_->endSend(id, close, true);
     engine_.endSend(id, close, request_id, true);
 }
+std::shared_ptr<in::Waiter> NativeRuntime::sendInternal(
+    int client, const std::shared_ptr<in::Route> &route, const in::Route::Resource &resource,
+    in::Lane lane, const in::GetOption &request, std::size_t reply_limit,
+    in::Route::Continuation continuation)
+{
+    return engine_.sendInternal(*lifecycle_, client, route, resource, lane,
+        {request.name.size(), reply_limit}, std::move(continuation),
+        [&](std::uint64_t id) {
+            auto function = api::make_object<api::getOption>(request.name);
+            return [this, client, id, function = std::move(function)]() mutable {
+                manager_->send(client, id, std::move(function));
+            };
+        });
+}
+
 NativeResponse NativeRuntime::receive(td::ClientManager::ClientId id, double timeout)
 {
     std::shared_ptr<Box> box;
@@ -415,6 +511,14 @@ extern "C" void tdlua_native_test_inject(int client, int value, int terminal)
                 std::to_string(value)));
     }
     NativeRuntime::instance().injectReceivedForTesting(client, std::move(object));
+}
+extern "C" void tdlua_native_test_inject_call(int client, int local_id)
+{
+    auto call = api::make_object<api::call>();
+    call->id_ = local_id;
+    call->state_ = api::make_object<api::callStateHangingUp>();
+    NativeRuntime::instance().injectReceivedForTesting(
+        client, api::make_object<api::updateCall>(std::move(call)));
 }
 extern "C" int tdlua_native_test_parallel()
 {

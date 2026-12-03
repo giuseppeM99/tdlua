@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #pragma once
 
+#include "tdlua/common/internal_route.h"
 #include "tdlua/common/failure_cleanup.h"
 #include "tdlua/common/identity_history.h"
 #include "tdlua/common/transport.h"
@@ -101,6 +102,7 @@ template <class Value> struct Envelope {
     // of formatting the object. Zero means "not classified numerically".
     std::int32_t event_type_id = 0;
     std::chrono::steady_clock::time_point acquired_at;
+    std::chrono::steady_clock::time_point backend_received;
     std::shared_ptr<GenericTicket> generic_ticket;
     Value value;
 };
@@ -119,6 +121,10 @@ template <class Value> class Source {
     virtual void cleanupAfterFailure(std::chrono::milliseconds) noexcept
     {
     }
+    virtual bool projectUpdate(const Envelope<Value> &, const internal::Route &,
+                               internal::Update &) const { return false; }
+    virtual internal::Reply projectReply(const Envelope<Value> &, std::size_t) const
+    { return {}; }
     virtual void terminalPublished(int)
     {
     }
@@ -136,7 +142,8 @@ template <class Value> class Mailbox {
         std::unique_lock<std::mutex> lock(mutex_);
         for (;;) {
             const Pop status = popLocked(item);
-            if (status != Pop::Timeout || std::chrono::steady_clock::now() >= deadline)
+            if (status != Pop::Timeout || (internal_work_ && internal_work_->load()) ||
+                std::chrono::steady_clock::now() >= deadline)
                 return status;
             changed_.wait_until(lock, deadline);
         }
@@ -163,6 +170,22 @@ template <class Value> class Mailbox {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         return terminal_;
+    }
+    void bindInternalWork(std::shared_ptr<std::atomic<bool>> work)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        internal_work_ = std::move(work);
+    }
+    void signalInternalWork() noexcept
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        changed_.notify_all();
+    }
+    bool hasWork() const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return stats_.depth != 0 || failure_ != Failure::None || terminal_ ||
+            (internal_work_ && internal_work_->load());
     }
     void publish(Envelope<Value> item)
     {
@@ -250,6 +273,7 @@ template <class Value> class Mailbox {
     MailboxStats stats_;
     Failure failure_ = Failure::None;
     bool terminal_ = false, orphan_ = false;
+    std::shared_ptr<std::atomic<bool>> internal_work_;
 };
 
 struct RuntimeStats {
@@ -404,6 +428,8 @@ template <class Value> class Runtime {
     ~Runtime()
     {
         stopAndJoin();
+        for (auto &entry : entries_)
+            if (entry.second.route) entry.second.route->close(internal::LocalState::Revoked);
     }
     Runtime(const Runtime &) = delete;
     Runtime &operator=(const Runtime &) = delete;
@@ -423,17 +449,21 @@ template <class Value> class Runtime {
     // Cleanup observes TDLib termination independently of public dispatch.
     void cleanupTerminal(int id)
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::unique_lock<std::mutex> lock(mutex_);
         auto it = entries_.find(id);
         if (it == entries_.end())
             return;
+        auto sink = it->second.route ? sink_ : nullptr;
         it->second.terminal = true;
+        closeInternalLocked(it->second, internal::LocalState::TransportTerminal, true);
         clearDemandLocked(id, it->second);
         it->second.box->terminal();
         if (it->second.orphan) {
             accumulateRetiredLocked(it->second.box);
             entries_.erase(it);
         }
+        lock.unlock();
+        if (sink) sink->ringClient(id);
     }
     void detachOwner(std::uint64_t owner)
     {
@@ -447,6 +477,7 @@ template <class Value> class Runtime {
             Entry &entry = it->second;
             if (entry.owner == owner && !entry.orphan) {
                 entry.orphan = true;
+                closeInternalLocked(entry, internal::LocalState::Revoked);
                 if (another_owner_can_finish_lifecycle) {
                     // No Lua driver or ordinary reply consumer survives this
                     // owner. Keep only accepted close/destroy lifecycle work
@@ -527,6 +558,7 @@ template <class Value> class Runtime {
         if (found != entries_.end() && !found->second.orphan) {
             Entry &entry = found->second;
             entry.orphan = true;
+            closeInternalLocked(entry, internal::LocalState::Revoked);
             if (entry.terminal) {
                 clearDemandLocked(id, entry);
             } else {
@@ -587,6 +619,100 @@ template <class Value> class Runtime {
         std::unique_lock<std::mutex> lock(mutex_);
         reapLocked(lock);
     }
+    std::shared_ptr<internal::Route> attachInternal(int id, std::uint64_t owner,
+                                                     internal::Route::Options options)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto found = entries_.find(id);
+        if (failure_ != Failure::None || state_ == State::Stopping || found == entries_.end() ||
+            found->second.owner != owner || found->second.orphan || found->second.terminal ||
+            found->second.lifecycle_demands || found->second.route)
+            return {};
+        if (!internal_budget_) internal_budget_ = std::make_shared<internal::Budget>();
+        auto sink = sink_;
+        std::weak_ptr<Box> box = found->second.box;
+        auto route = std::make_shared<internal::Route>(internal_budget_, std::move(options),
+            [sink, box, id] {
+                if (auto mailbox = box.lock()) mailbox->signalInternalWork();
+                if (sink) sink->ringClient(id);
+            });
+        startLocked();
+        route->start();
+        found->second.box->bindInternalWork(route->ownerWork());
+        found->second.route = route;
+        capture_internal_timing_.store(true, std::memory_order_relaxed);
+        ++generation_;
+        changed_.notify_all();
+        return route;
+    }
+
+    bool ownsInternal(int id, std::uint64_t owner,
+                      const std::shared_ptr<internal::Route> &route) const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto entry = entries_.find(id);
+        return route && entry != entries_.end() && !entry->second.orphan &&
+            entry->second.owner == owner && entry->second.route == route;
+    }
+
+    bool expectsInternalReply(int id, std::uint64_t request_id) const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto entry = entries_.find(id);
+        std::size_t limit = 0;
+        return entry != entries_.end() && entry->second.route &&
+            entry->second.route->replyLimit(request_id, limit);
+    }
+
+    bool capturesInternalTiming() const noexcept
+    {
+        return capture_internal_timing_.load(std::memory_order_relaxed);
+    }
+
+    // Prepare may allocate but cannot submit to TDLib. Once transmit begins,
+    // a thrown exception cannot prove that the backend rejected the request.
+    template <class Prepare>
+    std::shared_ptr<internal::Waiter> sendInternal(
+        FailureCleanup &ledger, int id, const std::shared_ptr<internal::Route> &route,
+        const internal::Route::Resource &resource, internal::Lane lane,
+        internal::Charge charge, internal::Route::Continuation continuation, Prepare prepare)
+    {
+        std::uint64_t request_id;
+        std::shared_ptr<internal::Waiter> waiter;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            const auto entry = entries_.find(id);
+            if (!route || entry == entries_.end() || entry->second.route != route ||
+                failure_ != Failure::None || entry->second.orphan || entry->second.terminal ||
+                entry->second.lifecycle_demands)
+                return {};
+            if (!next_internal_id_)
+                throw std::overflow_error("tdlua: internal request ID exhausted");
+            request_id = next_internal_id_++;
+            waiter = route->admit(request_id, resource, lane, charge.request_bytes, charge.reply_bytes,
+                                  std::move(continuation));
+        }
+        if (!waiter) return {};
+        try {
+            auto transmit = prepare(request_id);
+            if (!admitSend(ledger, id, false, request_id, ResponseClass::Internal)) {
+                route->settle(request_id, internal::Outcome::Rejected);
+                return waiter;
+            }
+            try {
+                transmit();
+            } catch (...) {
+                ledger.endSend(id, false, false);
+                route->settle(request_id, internal::Outcome::Ambiguous);
+                return waiter;
+            }
+            ledger.endSend(id, false, true);
+        } catch (...) {
+            route->settle(request_id, internal::Outcome::Rejected);
+        }
+        return waiter;
+    }
+
     // Registry -> ledger. fail() uses the same registry mutex, so a successful
     // admission precedes the public Failed transition or is rejected. No I/O,
     // hooks or user callbacks execute inside this critical section.
@@ -603,9 +729,18 @@ template <class Value> class Runtime {
                 return false;
             throw std::runtime_error(failureMessage(failure_));
         }
+        const bool internal_request = response_class == ResponseClass::Internal;
+        if (internal_request != internal::isInternalId(request_id))
+            throw std::logic_error("tdlua: request ID belongs to another route");
+        auto found = entries_.find(id);
+        if (internal_request && (close || found == entries_.end() || found->second.orphan ||
+            found->second.terminal || found->second.lifecycle_demands || !found->second.route ||
+            !found->second.route->pending(request_id)))
+            return false;
         if (!ledger.beginSend(id, close))
             return false;
-        auto found = entries_.find(id);
+        if (internal_request) return true; // has separate accounting and receive demand
+
         bool pending_added = false;
         bool lifecycle_added = false;
         const bool requires_receive_demand =
@@ -643,8 +778,17 @@ template <class Value> class Runtime {
     }
     void endSend(int id, bool close, std::uint64_t request_id, bool sent) noexcept
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::unique_lock<std::mutex> lock(mutex_);
         auto found = entries_.find(id);
+        if (found != entries_.end() && close && sent && found->second.route) {
+            closeInternalLocked(found->second, internal::LocalState::Revoked);
+            auto sink = sink_;
+            auto box = found->second.box;
+            lock.unlock();
+            box->signalInternalWork();
+            if (sink) sink->ringClient(id);
+            return;
+        }
         if (found != entries_.end() && !sent) {
             if (request_id)
                 erasePendingRequestLocked(found->second, request_id);
@@ -1077,6 +1221,7 @@ template <class Value> class Runtime {
         std::uint64_t owner = 0;
         std::shared_ptr<Box> box;
         bool orphan = false, terminal = false;
+        std::shared_ptr<internal::Route> route;
         std::size_t active_drivers = 0, lifecycle_demands = 0;
         std::size_t watch_demands = 0;
         std::size_t consumer_interests = 0;
@@ -1092,6 +1237,11 @@ template <class Value> class Runtime {
         std::deque<std::weak_ptr<GenericTicket>> generic_fifo;
         std::shared_ptr<std::atomic<std::size_t>> generic_pending;
     };
+    static void closeInternalLocked(Entry &entry, internal::LocalState state,
+                                    bool terminal = false) noexcept
+    {
+        if (entry.route) entry.route->close(state, terminal, false);
+    }
     static void erasePendingRequestLocked(Entry &entry, std::uint64_t request_id) noexcept
     {
         auto request = entry.pending_requests.find(request_id);
@@ -1105,6 +1255,7 @@ template <class Value> class Runtime {
             const Entry &entry = pair.second;
             count += entry.active_drivers + entry.lifecycle_demands;
             count += entry.watch_demands;
+            count += entry.route && entry.route->needsReceive() ? 1 : 0;
             count += entry.one_shot_pending ? 1 : 0;
             count += entry.one_shot_in_flight ? 1 : 0;
             for (const auto &request : entry.pending_requests)
@@ -1124,7 +1275,8 @@ template <class Value> class Runtime {
         for (const auto &pair : entries_) {
             const Entry &entry = pair.second;
             if (entry.active_drivers || entry.lifecycle_demands ||
-                entry.watch_demands || !entry.pending_requests.empty())
+                entry.watch_demands || (entry.route && entry.route->needsReceive()) ||
+                !entry.pending_requests.empty())
                 return true;
         }
         return false;
@@ -1138,7 +1290,7 @@ template <class Value> class Runtime {
                 entry.one_shot_pending || entry.one_shot_in_flight ||
                 !entry.pending_requests.empty())
                 return false;
-            if (entry.watch_demands) watch = true;
+            if (entry.watch_demands || (entry.route && entry.route->needsReceive())) watch = true;
         }
         return watch;
     }
@@ -1339,6 +1491,7 @@ template <class Value> class Runtime {
                  const std::set<int> &generic_interests_at_receive_start)
     {
         std::shared_ptr<Box> box;
+        std::shared_ptr<internal::Route> route;
         const int id = item.client;
         const bool terminal = item.terminal;
         const std::uint64_t request_id = item.request_id;
@@ -1348,7 +1501,7 @@ template <class Value> class Runtime {
             item.sequence = ++sequence_;
             const auto found = entries_.find(id);
             if (found == entries_.end()) {
-                if (known_ids_.contains(id)) {
+                if (known_ids_.contains(id) || internal::isInternalId(request_id)) {
                     ++stats_.abandoned;
                     return;
                 }
@@ -1359,11 +1512,35 @@ template <class Value> class Runtime {
                 return;
             }
             box = found->second.box;
+            route = found->second.route;
         }
         // Hooks may synchronize or fail, so run them outside the registry lock.
         // Demand and ownership are revalidated before the mailbox commit below.
         if (hooks_.before_publish)
             hooks_.before_publish(item);
+        if (internal::isInternalId(request_id)) {
+            std::size_t limit = 0;
+            if (route && route->replyLimit(request_id, limit)) {
+                internal::Reply reply;
+                try {
+                    reply = source_->projectReply(item, limit);
+                } catch (...) {}
+                route->settle(request_id, internal::Outcome::Completed, std::move(reply));
+            }
+            // Even mismatched or duplicate internal IDs cannot escape to Lua.
+            return;
+        }
+        if (route && !terminal && request_id == 0) {
+            internal::Update update;
+            update.backend_received = item.backend_received;
+            update.received = item.acquired_at;
+            try {
+                if (source_->projectUpdate(item, *route, update))
+                    route->publish(std::move(update));
+            } catch (...) {
+                route->close(internal::LocalState::Failed);
+            }
+        }
         bool published = false;
         std::shared_ptr<ReadinessSink> sink;
         {
@@ -1486,6 +1663,7 @@ template <class Value> class Runtime {
                         entry.protected_requests.erase(request_id);
                     if (terminal) {
                         entry.terminal = true;
+                        closeInternalLocked(entry, internal::LocalState::TransportTerminal, true);
                         clearDemandLocked(id, entry);
                         box->terminal();
                         if (entry.orphan) {
@@ -1523,6 +1701,7 @@ template <class Value> class Runtime {
                 pair.second.watch_demands = 0;
                 pair.second.subscription_generic = 0;
                 pair.second.subscription_handlers = 0;
+                closeInternalLocked(pair.second, internal::LocalState::Failed);
                 pair.second.box->fail(failure_);
             }
             changed_.notify_all();
@@ -1622,6 +1801,9 @@ template <class Value> class Runtime {
     std::shared_ptr<GenericBufferMetrics> generic_metrics_;
     std::shared_ptr<GenericBufferMetrics> subscription_metrics_;
     mutable std::mutex mutex_;
+    std::atomic<bool> capture_internal_timing_{false};
+    std::uint64_t next_internal_id_ = internal::firstRequestId;
+    std::shared_ptr<internal::Budget> internal_budget_;
     std::condition_variable changed_;
     std::map<int, Entry> entries_;
     std::map<std::uint64_t, int> driver_tokens_;

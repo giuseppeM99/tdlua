@@ -12,6 +12,11 @@ class JsonRuntime {
     using Box = Engine::Box;
     static JsonRuntime &instance();
     std::uint64_t attachVm();
+    std::shared_ptr<tdlua::internal::Waiter> sendInternal(
+        int client, const std::shared_ptr<tdlua::internal::Route> &route,
+        const tdlua::internal::Route::Resource &resource, tdlua::internal::Lane lane,
+        const tdlua::internal::GetOption &request, std::size_t reply_limit,
+        tdlua::internal::Route::Continuation continuation = {});
     void detachVm(std::uint64_t owner);
     std::int32_t createClient(std::uint64_t owner);
     void send(std::int32_t client, const nlohmann::json &request,

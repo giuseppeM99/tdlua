@@ -7,10 +7,37 @@
 
 namespace {
 using json = nlohmann::json;
+namespace in = tdlua::internal;
+
+std::uint64_t internalId(const json &value)
+{
+    if (!value.is_string()) return 0;
+    const auto &text = value.get_ref<const std::string &>();
+    if (text.empty() || text.size() > 20 || text.front() == '0') return 0;
+    std::uint64_t id = 0;
+    for (char c : text) {
+        if (c < '0' || c > '9') return 0;
+        const unsigned digit = c - '0';
+        if (id > (UINT64_MAX - digit) / 10) return 0;
+        id = id * 10 + digit;
+    }
+    return in::isInternalId(id) ? id : 0;
+}
+
+void readText(const json &value, const char *key, std::size_t limit, in::Reply &reply)
+{
+    auto field = value.find(key);
+    if (field == value.end() || !field->is_string()) return;
+    const auto &text = field->get_ref<const std::string &>();
+    if (text.size() <= limit) reply.text = text;
+    else reply.kind = in::ReplyKind::Oversize;
+}
 std::uint64_t requestId(const json &value)
 {
     const auto extra = value.find("@extra");
     if (extra == value.end() || !extra->is_object()) return 0;
+    const auto internal = extra->find("__tdlua_internal_id");
+    if (internal != extra->end()) return internalId(*internal);
     const auto request = extra->find("__tdlua_request_id");
     if (request == extra->end()) return 0;
     if (request->is_number_unsigned()) return request->get<std::uint64_t>();
@@ -58,6 +85,68 @@ class JsonSource final : public tdlua::receiver::Source<json>,
         test_changed.notify_all();
     }
 #endif
+    bool projectUpdate(const tdlua::receiver::Envelope<json> &item,
+                       const in::Route &route, in::Update &update) const override
+    {
+        const auto &type = item.event_type;
+        if (type == "updateOption") {
+            update.kind = in::UpdateKind::Option;
+            if (!route.wants(update.kind)) return false;
+            const auto field = item.value.find("name");
+            if (field == item.value.end() || !field->is_string()) return false;
+            const auto &name = field->get_ref<const std::string &>();
+            if (name.size() > 256) return false;
+            update.name = name;
+            return true;
+        }
+        if (type == "updateAuthorizationState")
+            return route.wants(in::UpdateKind::Authorization);
+        if (type == "updateCall" || type == "updateGroupCall") {
+            update.kind = type == "updateCall" ? in::UpdateKind::Call : in::UpdateKind::GroupCall;
+            if (!route.wants(update.kind)) return false;
+            const auto field = item.value.find(type == "updateCall" ? "call" : "group_call");
+            if (field == item.value.end() || !field->is_object()) return false;
+            const auto id = field->find("id");
+            if (id == field->end() || !id->is_number_integer()) return false;
+            if (id->is_number_unsigned() && id->get<std::uint64_t>() > INT32_MAX) return false;
+            update.local_id = id->get<std::int64_t>();
+            return update.local_id > 0 && update.local_id <= INT32_MAX;
+        }
+        return false;
+    }
+
+    in::Reply projectReply(const tdlua::receiver::Envelope<json> &item,
+                           std::size_t limit) const override
+    {
+        in::Reply reply;
+        const auto &type = item.event_type;
+        if (type == "error") {
+            reply.kind = in::ReplyKind::Error;
+            reply.number = item.value.value("code", std::int64_t(0));
+            readText(item.value, "message", limit, reply);
+        } else if (type == "optionValueString") {
+            reply.kind = in::ReplyKind::Text;
+            readText(item.value, "value", limit, reply);
+        } else if (type == "optionValueBoolean") {
+            reply.kind = in::ReplyKind::Boolean;
+            reply.number = item.value.value("value", false);
+        } else if (type == "optionValueEmpty") {
+            reply.kind = in::ReplyKind::Empty;
+        } else if (type == "optionValueInteger") {
+            const auto field = item.value.find("value");
+            // int64 is a decimal string in the pinned TDLib JSON schema.
+            if (field == item.value.end() || !field->is_string()) return reply;
+            const auto &text = field->get_ref<const std::string &>();
+            if (text.empty() || text.size() > 20 ||
+                text.find_first_not_of("0123456789", text.front() == '-' ? 1 : 0) !=
+                    std::string::npos)
+                return reply;
+            std::size_t length = 0;
+            reply.number = std::stoll(text, &length);
+            if (length == text.size()) reply.kind = in::ReplyKind::Integer;
+        }
+        return reply;
+    }
     JsonRuntime::Engine *engine = nullptr;
     void terminalPublished(int id) override
     {
@@ -105,7 +194,11 @@ class JsonSource final : public tdlua::receiver::Source<json>,
                 item = std::move(injected_.front());
                 injected_.pop_front();
                 lock.unlock();
-                lifecycle_->observe(item.client, item.terminal);
+                if (engine && engine->capturesInternalTiming())
+                    item.backend_received = in::Waiter::Clock::now();
+                if (!in::isInternalId(item.request_id) ||
+                    (engine && engine->expectsInternalReply(item.client, item.request_id)))
+                    lifecycle_->observe(item.client, item.terminal);
                 return true;
             }
         }
@@ -118,6 +211,8 @@ class JsonSource final : public tdlua::receiver::Source<json>,
         const char *result = td_receive(timeout.count() / 1000.0);
         if (!result)
             return false;
+        if (engine && engine->capturesInternalTiming())
+            item.backend_received = in::Waiter::Clock::now();
         // Parse immediately. No TDLib pointer survives this call or the next receive.
         try {
             item.value = json::parse(result);
@@ -140,7 +235,9 @@ class JsonSource final : public tdlua::receiver::Source<json>,
             const auto &auth = item.value.at("authorization_state");
             item.terminal = auth.value("@type", std::string()) == "authorizationStateClosed";
         }
-        lifecycle_->observe(item.client, item.terminal);
+        if (!in::isInternalId(item.request_id) ||
+            (engine && engine->expectsInternalReply(item.client, item.request_id)))
+            lifecycle_->observe(item.client, item.terminal);
 #ifdef TDLUA_TESTING
         if (item.terminal && test_hold_terminal.load()) {
             held_.push_back(std::move(item));
@@ -315,6 +412,21 @@ void JsonRuntime::send(std::int32_t client, const json &request,
     lifecycle_->endSend(client, close, true);
     engine_.endSend(client, close, request_id, true);
 }
+std::shared_ptr<in::Waiter> JsonRuntime::sendInternal(
+    int client, const std::shared_ptr<in::Route> &route, const in::Route::Resource &resource,
+    in::Lane lane, const in::GetOption &request, std::size_t reply_limit,
+    in::Route::Continuation continuation)
+{
+    return engine_.sendInternal(*lifecycle_, client, route, resource, lane,
+        {request.name.size(), reply_limit}, std::move(continuation),
+        [&](std::uint64_t id) {
+            const auto data = std::make_shared<const std::string>(
+                json{{"@type", "getOption"}, {"name", request.name},
+                     {"@extra", {{"__tdlua_internal_id", std::to_string(id)}}}}.dump());
+            return [client, data] { td_send(client, data->c_str()); };
+        });
+}
+
 json JsonRuntime::execute(const json &request)
 {
     engine_.checkHealthy();
