@@ -280,8 +280,10 @@ AudioDevice::AudioDevice(std::shared_ptr<Track> tx, std::shared_ptr<Track> rx)
     tgcalls::FakeAudioDeviceModule::Options options;
     options.num_channels = 1;
     options.scheduler_ = [tasks = tasks_](auto job) { tasks->start(std::move(job)); };
-    module_ = tgcalls::FakeAudioDeviceModule::Creator(std::make_shared<Renderer>(std::move(rx)),
-        std::make_shared<Recorder>(std::move(tx)), std::move(options))(nullptr);
+    auto renderer = rx ? std::make_shared<Renderer>(std::move(rx)) : nullptr;
+    auto recorder = tx ? std::make_shared<Recorder>(std::move(tx)) : nullptr;
+    module_ = tgcalls::FakeAudioDeviceModule::Creator(std::move(renderer), std::move(recorder),
+                                                      std::move(options))(nullptr);
 }
 AudioDevice::~AudioDevice() { stop(); }
 void AudioDevice::stop()

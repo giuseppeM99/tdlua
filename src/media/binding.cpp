@@ -15,6 +15,7 @@
 namespace tdlua::media {
 #ifdef TDLUA_TESTING
 bool rtcControlledSmoke();
+bool broadcastFixtureSmoke(const std::string &fixture);
 #endif
 
 namespace {
@@ -707,6 +708,17 @@ void pushPresentationState(lua_State *L, const PresentationStatus &status)
     }
 }
 
+const char *groupModeName(GroupMode mode)
+{
+    switch (mode) {
+    case GroupMode::Auto: return "auto";
+    case GroupMode::Rtc: return "rtc";
+    case GroupMode::Unified: return "broadcast_unified";
+    case GroupMode::Unsupported: return "unsupported";
+    }
+    return "unsupported";
+}
+
 void pushRtcState(lua_State *L, const BoundSession &session)
 {
     const auto status = session.rtc->status();
@@ -721,6 +733,16 @@ void pushRtcState(lua_State *L, const BoundSession &session)
     boolean(L, "engine_stopped", status.engine_stopped);
     boolean(L, "muted", status.muted);
     boolean(L, "topology_overflow", session.topology_overflow);
+    if (status.kind == RtcKind::Group) {
+        text(L, "requested_mode", groupModeName(session.rtc->options.mode));
+        text(L, "negotiated_mode", groupModeName(status.negotiated));
+        text(L, "effective_mode", groupModeName(status.effective));
+        if (status.effective == GroupMode::Unified) {
+            const auto stats = session.rtc->broadcast()->stats();
+            boolean(L, "live_edge_available", stats.edges > 0);
+            boolean(L, "segments_available", stats.segments > 0);
+        }
+    }
     if (const auto crypto = session.rtc->crypto())
         boolean(L, "crypto_ready", crypto->available());
     if (session.presentation) {
@@ -739,13 +761,14 @@ void LuaMedia::syncTopology(const std::shared_ptr<BoundSession> &session)
     if (!session->rtc) return;
     if (session->rtc->media->stopping()) return;
     const auto remote = session->rtc->remoteTracks();
+    const auto unified = session->rtc->status().effective == GroupMode::Unified;
     std::erase_if(session->tracks, [&](const auto &handle) {
         if (handle->screen_tx) {
             if (session->presentation && handle->track == session->presentation->track) {
                 const auto phase = session->presentation->status().phase;
                 if (phase != Phase::Closing && phase != Phase::Closed && phase != Phase::Failed) return false;
             }
-        } else {
+        } else if (!(unified && handle->track->direction == Direction::Source)) {
             if (!handle->remote) return false;
             const auto observer = std::find_if(remote.begin(), remote.end(), [&](const auto &entry) {
                 return entry.track == handle->track;
@@ -1033,6 +1056,7 @@ internal::Route::Options rtcRouteOptions(const std::shared_ptr<LuaMedia> &contex
         options.interests |= internal::Route::interest(kind);
     options.update_capacity = 192;
     options.lanes[static_cast<std::size_t>(internal::Lane::Crypto)] = {12, 2 * 1024 * 1024};
+    options.lanes[static_cast<std::size_t>(internal::Lane::Broadcast)] = {3, 3 * (max_stream_part + 4096)};
     options.invalidate_media = [controller](const auto &update) { controller->observeCrypto(update); };
     options.observe = [controller](const auto &update) { controller->observe(update); };
     options.on_close = [controller, stop](auto) { controller->shutdown(); stop(); };
@@ -1197,7 +1221,7 @@ int trackFormat(lua_State *L)
     text(L, "direction", track.track->direction == Direction::Source ? "tx" : "rx");
     integer(L, "id", track.id);
     if (auto session = track.owner.lock()) text(L, "role", trackRole(track, *session));
-    if (track.remote) {
+    if (track.remote && track.remote->participant.owner.id) {
         lua_createtable(L, 0, 2);
         text(L, "kind", track.remote->participant.owner.kind == Sender::Kind::User ? "user" : "chat");
         integer(L, "id", track.remote->participant.owner.id);
@@ -1441,7 +1465,9 @@ int sessionStartPresentation(lua_State *L)
     auto session = handle<BoundSession>(L, 1, SessionName);
     auto owner = session->owner.lock();
     auto scheduler = owner ? owner->core.lock() : nullptr;
-    require(session->rtc && !session->closed() && scheduler && session->rtc->status().kind == RtcKind::Group,
+    require(session->rtc && !session->closed() && scheduler && session->rtc->status().kind == RtcKind::Group &&
+            session->rtc->status().effective != GroupMode::Unified &&
+            session->rtc->options.mode != GroupMode::Unified,
             "media: presentation requires a group RTC session");
     require(lua_istable(L, 2), "media: expected presentation options");
     if (session->presentation) {
@@ -1542,15 +1568,22 @@ int sessionCapabilities(lua_State *L)
     lua_createtable(L, 0, 3);
     const auto kind = s->rtc ? s->rtc->status().kind : RtcKind::Private;
     boolean(L, "mixed_audio", kind != RtcKind::Private);
-    boolean(L, "video_subscription", kind != RtcKind::Private);
+    const auto unified = s->rtc && s->rtc->status().effective == GroupMode::Unified;
+    boolean(L, "video_subscription", kind != RtcKind::Private && !unified);
+    boolean(L, "broadcast", unified);
     boolean(L, "e2e", kind == RtcKind::Conference);
     boolean(L, "video_tx", s->rtc && s->rtc->options.video);
-    boolean(L, "presentation", s->rtc && s->rtc->status().kind == RtcKind::Group);
+    boolean(L, "presentation", s->rtc && s->rtc->status().kind == RtcKind::Group && !unified);
     return 1;
 }
 
 const char *trackRole(const LocalTrack &t, const BoundSession &session)
 {
+    if (session.rtc && session.rtc->options.entry == Entry::Join &&
+        t.track->format.kind == Kind::Video && t.track->direction == Direction::Sink && !t.remote)
+        return "unified";
+    if (session.rtc && session.rtc->status().effective == GroupMode::Unified)
+        return t.track->format.kind == Kind::Video ? "unified" : "mixed";
     if (t.track->format.kind == Kind::Video)
         return t.screen_tx || (t.remote && t.remote->screen) ? "presentation" : "camera";
     if (t.track->direction == Direction::Source) return "microphone";
@@ -1608,6 +1641,36 @@ int sessionStats(lua_State *L)
     integer(L, "native_bytes", s->session->budget()->used());
     integer(L, "tracks", s->tracks.size());
     integer(L, "pending_callbacks", s->running);
+    if (s->rtc && s->rtc->status().effective == GroupMode::Unified) {
+        const auto stats = s->rtc->broadcast()->stats();
+        lua_newtable(L);
+        integer(L, "requests", stats.requests);
+        integer(L, "completed", stats.completed);
+        integer(L, "edges", stats.edges);
+        integer(L, "segments", stats.segments);
+        integer(L, "not_ready", stats.not_ready);
+        integer(L, "resync", stats.resync);
+        integer(L, "invalid", stats.invalid);
+        integer(L, "timed_out", stats.timed_out);
+        integer(L, "refused", stats.refused);
+        integer(L, "cancelled", stats.cancelled);
+        integer(L, "bytes", stats.bytes);
+        integer(L, "largest", stats.largest);
+        integer(L, "mean_completion_us", stats.completed ? stats.total_us / stats.completed : 0);
+        integer(L, "max_completion_us", stats.max_us);
+        integer(L, "json_decode_us", stats.json_decode_us);
+        integer(L, "json_decode_max_us", stats.json_decode_max_us);
+        integer(L, "jobs", stats.queued);
+        integer(L, "pending", stats.transport.in_flight.requests);
+        integer(L, "pending_bytes", stats.transport.in_flight.bytes);
+        integer(L, "peak_requests", stats.transport.peak.requests);
+        integer(L, "peak_bytes", stats.transport.peak.bytes);
+        integer(L, "late", stats.transport.late);
+        lua_pushinteger(L, stats.first_edge_ms); lua_setfield(L, -2, "first_edge_ms");
+        lua_pushinteger(L, stats.first_part_ms); lua_setfield(L, -2, "first_part_ms");
+        lua_pushinteger(L, stats.last_part_ms); lua_setfield(L, -2, "last_part_ms");
+        lua_setfield(L, -2, "broadcast");
+    }
     if (s->rtc) if (const auto bridge = s->rtc->crypto()) {
         const auto stats = bridge->stats();
         lua_newtable(L);
@@ -1698,6 +1761,8 @@ int subscribeTrack(lua_State *L, std::optional<VideoSubscription::Quality> quali
     auto owner = session ? session->owner.lock() : nullptr;
     require(owner && session->rtc && track->remote && !track->retired && !session->closed(),
             "media: subscription requires a live remote camera track");
+    require(session->rtc->status().effective != GroupMode::Unified,
+            "media: unified Broadcast video has no participant subscription");
     owner->syncTopology(session);
     require(!track->retired, "media: remote camera track retired");
     require(owner->rtc->subscription(session->rtc, track->track, quality),
@@ -1776,7 +1841,21 @@ int openRtc(lua_State *L, Entry operation)
     const bool group = operation == Entry::Join || conferenceEntry(operation);
     RtcOptions config{operation, id};
     config.muted = flag(L, opts, "muted");
+    bool receive_only = false;
     if (operation == Entry::Join) {
+        const auto mode = stringField(L, opts, "mode");
+        if (mode == "rtc") config.mode = GroupMode::Rtc;
+        else if (mode == "broadcast") config.mode = GroupMode::Unified;
+        else require(mode.empty() || mode == "auto", "media: expected auto, rtc or broadcast");
+        lua_getfield(L, opts, "video");
+        if (lua_istable(L, -1)) {
+            lua_getfield(L, -1, "sink");
+            receive_only = !lua_isnil(L, -1);
+            lua_pop(L, 1);
+        }
+        lua_pop(L, 1);
+        require(!receive_only || config.mode != GroupMode::Rtc, "media: use participant video sinks for Group RTC");
+        receive_only = receive_only || config.mode == GroupMode::Unified;
         config.invite_hash = stringField(L, opts, "invite_hash");
         require(config.invite_hash.size() <= 256, "media: invite hash too long");
         lua_getfield(L, opts, "participant");
@@ -1819,13 +1898,17 @@ int openRtc(lua_State *L, Entry operation)
         const bool options = lua_istable(L, table);
         require(options || lua_isnil(L, table) || (video && lua_isboolean(L, table)),
                 "media: invalid audio or video options");
-        if (video && !(options || lua_toboolean(L, table))) continue;
-        if (video) config.video = true;
+        if (video && !receive_only && !(options || lua_toboolean(L, table))) continue;
+        if (video && !receive_only) config.video = true;
         for (auto direction : {Direction::Source, Direction::Sink}) {
             if (options) lua_getfield(L, table, direction == Direction::Source ? "source" : "sink");
             else lua_pushnil(L);
             const int endpoint_index = lua_gettop(L);
-            if (group && video && direction == Direction::Sink) {
+            if (receive_only && direction == Direction::Source) {
+                require(lua_isnil(L, endpoint_index), "media: Broadcast RX cannot use source attachments");
+                continue;
+            }
+            if (!receive_only && group && video && direction == Direction::Sink) {
                 require(lua_isnil(L, endpoint_index), "media: attach group video sinks to participant tracks");
                 continue;
             }
@@ -1874,6 +1957,15 @@ int contextJoin(lua_State *L) { return openRtc(L, Entry::Join); }
 int contextCreateConference(lua_State *L) { return openRtc(L, Entry::CreateConference); }
 int contextJoinConference(lua_State *L) { return openRtc(L, Entry::JoinConference); }
 #ifdef TDLUA_TESTING
+int broadcastSmoke(lua_State *L)
+{
+    std::size_t size = 0;
+    const auto *fixture = luaL_checklstring(L, 1, &size);
+    require(size <= max_stream_part, "Broadcast fixture exceeds the request budget");
+    lua_pushboolean(L, broadcastFixtureSmoke(std::string(fixture, size)));
+    return 1;
+}
+
 int engineSmoke(lua_State *L)
 {
     lua_pushboolean(L, rtcFactorySmoke());
@@ -2119,6 +2211,8 @@ void registerModule(lua_State *L)
     lua_setfield(L, -2, "_native_smoke");
     lua_pushcfunction(L, checkedCall<engineSmoke>);
     lua_setfield(L, -2, "_rtc_smoke");
+    lua_pushcfunction(L, checkedCall<broadcastSmoke>);
+    lua_setfield(L, -2, "_broadcast_smoke");
     lua_pushcfunction(L, checkedCall<controlledSmoke>);
     lua_setfield(L, -2, "_rtc_controlled_smoke");
 #endif

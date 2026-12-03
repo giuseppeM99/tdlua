@@ -155,6 +155,9 @@ inline api::object_ptr<api::Function> request(const RtcRequest &command)
             std::bit_cast<std::int32_t>(command.audio), command.payload, command.muted, command.video);
         return make_object<api::joinVideoChat>(command.call_id, std::move(as), std::move(params), command.invite_hash);
     }
+    case Op::StreamEdge: return make_object<api::getGroupCallStreams>(command.call_id);
+    case Op::StreamPart: return make_object<api::getGroupCallStreamSegment>(command.call_id, command.time_offset,
+        0, 1, make_object<api::groupCallVideoQualityFull>());
     case Op::GetMe: return make_object<api::getMe>();
     case Op::CreateConference:
     case Op::JoinConference: {

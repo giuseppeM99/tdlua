@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #pragma once
 #include "tdlua/common/internal_route.h"
-#include "tdlua/media/rtc_crypto.h"
+#include "tdlua/media/rtc_broadcast.h"
 #include "tdlua/media/runtime.h"
 #include <deque>
 #include <map>
@@ -29,6 +29,7 @@ struct RtcOptions {
     Sender sender;
     std::string invite_hash;
     std::int64_t chat_id = 0, message_id = 0;
+    GroupMode mode = GroupMode::Auto;
 };
 
 struct RtcStatus {
@@ -40,6 +41,7 @@ struct RtcStatus {
     CloseReply close_reply = CloseReply::None;
     bool signaling_confirmed = false, was_ready = false, engine_stopped = true, muted = false;
     std::string error;
+    GroupMode negotiated = GroupMode::Auto, effective = GroupMode::Auto;
     std::uint64_t serial = 0;
 };
 
@@ -90,6 +92,7 @@ public:
     std::vector<RtcRemoteTrack> remoteTracks() const;
     bool drained() const;
     std::shared_ptr<ConferenceCrypto> crypto() const;
+    std::shared_ptr<BroadcastSource> broadcast() const;
     const std::shared_ptr<Session> media;
     const RtcOptions options;
 
@@ -118,6 +121,8 @@ private:
     std::optional<Participant> self_;
     std::shared_ptr<Presentation> presentation_;
     std::shared_ptr<ConferenceCrypto> crypto_;
+    std::shared_ptr<BroadcastSource> broadcast_;
+    bool rtmp_ = false;
     ConferenceCrypto::Members observed_members_; // actor only
 };
 
@@ -129,7 +134,8 @@ public:
         std::function<Protocol()> protocol = privateProtocol;
         std::function<std::unique_ptr<RtcEngine>(const CallSnapshot &, const RtcTracks &, RtcCallbacks)> private_call =
             startPrivate;
-        std::function<std::unique_ptr<RtcEngine>(const RtcTracks &, RtcCallbacks, bool)> group = prepareGroup;
+        std::function<std::unique_ptr<RtcEngine>(const RtcTracks &, RtcCallbacks, bool,
+            std::shared_ptr<BroadcastSource>)> group = prepareGroup;
         std::function<std::unique_ptr<RtcEngine>(const std::shared_ptr<Track> &, RtcCallbacks)> presentation =
             preparePresentation;
         std::function<std::unique_ptr<RtcEngine>(const RtcTracks &, RtcCallbacks, bool, CryptoTransform)> conference =
@@ -175,6 +181,8 @@ private:
     void prepareGroupEngine(const Call &call);
     void bindConference(const Call &call, int id, std::string payload);
     void activateGroup(const Call &call, const std::string &payload);
+    void activateBroadcast(const Call &call);
+    void broadcastEvent(const Call &call, bool fatal);
     void watchGroupPreparation(const Call &call, std::shared_ptr<internal::Waiter> waiter = {});
     void join(const Call &call, std::uint32_t audio, std::string payload);
     void ingestPrivate(const Call &call, const CallSnapshot &known);

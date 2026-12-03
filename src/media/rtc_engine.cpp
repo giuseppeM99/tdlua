@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "tdlua/media/rtc_engine.h"
+#include "tdlua/media/rtc_broadcast.h"
 #include "tdlua/media/tgcalls.h"
 
 #include "InstanceImpl.h"
@@ -12,6 +13,7 @@
 #include "group/GroupInstanceCustomImpl.h"
 #include "group/GroupJoinPayload.h"
 #include "group/GroupJoinPayloadInternal.h"
+#include "third-party/json11.hpp"
 #include "platform/PlatformInterface.h"
 #include "platform/tdesktop/VideoCapturerTrackSource.h"
 #include "v2/InstanceV2Impl.h"
@@ -345,10 +347,20 @@ private:
     std::vector<Pending> waiting_;
 };
 
+class BroadcastToken final : public tgcalls::BroadcastPartTask {
+public:
+    explicit BroadcastToken(BroadcastSource::Cancel cancelled) : cancelled_(std::move(cancelled)) {}
+    void cancel() override { if (cancelled_) cancelled_->store(true); }
+private:
+    BroadcastSource::Cancel cancelled_;
+};
+
 class GroupEngine final : public RtcEngine {
 public:
-    GroupEngine(const RtcTracks &tracks, RtcCallbacks callbacks, bool muted, bool screen = false, CryptoTransform crypto = {})
-        : io_(tracks, !screen), threads_(tgcalls::Threads::getThreads()), mapping_(std::make_shared<AudioMapping>())
+    GroupEngine(const RtcTracks &tracks, RtcCallbacks callbacks, bool muted, bool screen = false, CryptoTransform crypto = {},
+                std::shared_ptr<BroadcastSource> broadcast = {})
+        : io_(tracks, !screen), threads_(tgcalls::Threads::getThreads()), mapping_(std::make_shared<AudioMapping>()),
+          broadcast_(std::move(broadcast))
     {
         tgcalls::GroupInstanceDescriptor desc{};
         desc.threads = threads_;
@@ -357,9 +369,35 @@ public:
         desc.isConference = bool(crypto);
         desc.e2eEncryptDecrypt = std::move(crypto);
         if (!screen) desc.createAudioDeviceModule = io_.admCreator();
-        desc.networkStateUpdated = [state = std::move(callbacks.connection)](auto status) {
+        desc.disableAudioInput = !tracks.audio_tx;
+        if (broadcast_) {
+            desc.requestCurrentTime = [source = broadcast_](auto done) {
+                return std::make_shared<BroadcastToken>(source->request(0, [done = std::move(done)](auto part) {
+                    done(part.edge);
+                }));
+            };
+            desc.requestVideoBroadcastPart = [source = broadcast_](auto timestamp, auto duration, auto channel,
+                                                                   auto quality, auto done) {
+                if (timestamp <= 0 || timestamp >= 9007199254740992LL || duration != 1000 || channel != 1 ||
+                    quality != tgcalls::VideoChannelDescription::Quality::Full) {
+                    return std::make_shared<BroadcastToken>(source->request(-1, {}));
+                }
+                return std::make_shared<BroadcastToken>(source->request(timestamp,
+                    [done = std::move(done)](BroadcastSource::Part part) {
+                        tgcalls::BroadcastPart result;
+                        result.timestampMilliseconds = part.timestamp;
+                        if (part.status == BroadcastSource::Status::Ready) {
+                            result.status = tgcalls::BroadcastPart::Status::Success;
+                            result.data.assign(part.bytes.begin(), part.bytes.end());
+                        } else result.status = part.status == BroadcastSource::Status::Resync
+                            ? tgcalls::BroadcastPart::Status::ResyncNeeded : tgcalls::BroadcastPart::Status::NotReady;
+                        done(std::move(result));
+                    }));
+            };
+        }
+        desc.networkStateUpdated = [state = std::move(callbacks.connection), broadcast = bool(broadcast_)](auto status) {
             if (!state) return;
-            if (status.connectionMode == tgcalls::GroupConnectionMode::GroupConnectionModeBroadcast)
+            if (!broadcast && status.connectionMode == tgcalls::GroupConnectionMode::GroupConnectionModeBroadcast)
                 state(Connection::Failed);
             else state(status.isConnected ? Connection::Connected : Connection::Connecting);
         };
@@ -382,6 +420,27 @@ public:
         engine_->emitJoinPayload([reply = std::move(reply)](const auto &payload) {
             reply(payload.audioSsrc, payload.json);
         });
+    }
+    GroupMode joinMode(const std::string &reply, bool rtmp) const override {
+        std::string error;
+        const auto value = json11::Json::parse(reply, error);
+        if (!error.empty() || !value.is_object()) return GroupMode::Unsupported;
+        const auto &fields = value.object_items();
+        const auto stream = fields.find("stream");
+        if (stream == fields.end() || (stream->second.is_bool() && !stream->second.bool_value()))
+            return rtmp ? GroupMode::Unsupported : GroupMode::Rtc;
+        if (!stream->second.bool_value()) return GroupMode::Unsupported;
+        const auto flag = fields.find("rtmp");
+        if (flag != fields.end()) return flag->second.bool_value() ? GroupMode::Unified : GroupMode::Unsupported;
+        return rtmp ? GroupMode::Unified : GroupMode::Unsupported;
+    }
+    bool startBroadcast(const std::shared_ptr<Track> &track) override {
+        if (!broadcast_ || !track) return false;
+        unified_sink_ = io_.rx ? io_.rx : std::shared_ptr<VideoSink>(videoSink(track));
+        engine_->setIsMuted(true);
+        engine_->addIncomingVideoOutput("unified", unified_sink_);
+        engine_->setConnectionMode(tgcalls::GroupConnectionMode::GroupConnectionModeBroadcast, false, true);
+        return true;
     }
     bool applyJoin(std::string reply) override {
         if (reply.empty() || reply.size() > max_join_payload) return false;
@@ -446,6 +505,8 @@ private:
     EngineMedia io_;
     const std::shared_ptr<tgcalls::Threads> threads_;
     const std::shared_ptr<AudioMapping> mapping_;
+    const std::shared_ptr<BroadcastSource> broadcast_;
+    std::shared_ptr<VideoSink> unified_sink_;
     std::map<std::string, Output> attached_;
     std::unique_ptr<tgcalls::GroupInstanceCustomImpl> engine_;
 };
@@ -465,9 +526,11 @@ std::unique_ptr<RtcEngine> startPrivate(const CallSnapshot &call, const RtcTrack
     return std::make_unique<PrivateEngine>(call, tracks, std::move(callbacks));
 }
 
-std::unique_ptr<RtcEngine> prepareGroup(const RtcTracks &tracks, RtcCallbacks callbacks, bool muted)
+std::unique_ptr<RtcEngine> prepareGroup(const RtcTracks &tracks, RtcCallbacks callbacks, bool muted,
+                                         std::shared_ptr<BroadcastSource> broadcast)
 {
-    return std::make_unique<GroupEngine>(tracks, std::move(callbacks), muted);
+    return std::make_unique<GroupEngine>(tracks, std::move(callbacks), muted, false, CryptoTransform{},
+                                         std::move(broadcast));
 }
 
 std::unique_ptr<RtcEngine> prepareConference(const RtcTracks &tracks, RtcCallbacks callbacks, bool muted,
@@ -485,6 +548,69 @@ std::unique_ptr<RtcEngine> preparePresentation(const std::shared_ptr<Track> &tra
 }
 
 #ifdef TDLUA_TESTING
+bool broadcastFixtureSmoke(const std::string &fixture)
+{
+    if (!validUnifiedPart(fixture) || validUnifiedPart(fixture.substr(0, 20))) return false;
+    namespace in = internal;
+    auto route = std::make_shared<in::Route>(std::make_shared<in::Budget>(), in::Route::Options{}, [] {});
+    struct CloseRoute {
+        std::shared_ptr<in::Route> route;
+        ~CloseRoute() { route->close(in::LocalState::TransportTerminal, true); }
+    } close_route{route};
+    route->start();
+    std::uint64_t id = 0;
+    bool not_ready = true;
+    const auto source = std::make_shared<BroadcastSource>(route,
+        [&](const auto &owner, const auto &scope, const RtcRequest &request, auto limit, auto done) {
+            const auto token = ++id;
+            auto waiter = owner->admit(token, scope, in::Lane::Broadcast, request.charge(), limit, std::move(done));
+            if (!waiter) return waiter;
+            if (request.op == RtcRequest::Op::StreamEdge)
+                owner->settle(token, in::Outcome::Completed, {in::ReplyKind::StreamEdge, 1700000010000LL});
+            else if (std::exchange(not_ready, false))
+                owner->settle(token, in::Outcome::Completed, {in::ReplyKind::Error, 400, "TIME_TOO_BIG"});
+            else owner->settle(token, in::Outcome::Completed, {in::ReplyKind::Bytes, 0, fixture});
+            return waiter;
+        }, 1, [](bool) {});
+    auto budget = clientBudget();
+    auto make = [&](Format format, bool dynamic) {
+        Options options;
+        options.format = format;
+        options.direction = Direction::Sink;
+        options.dynamic_video = dynamic;
+        auto track = std::make_shared<Track>(format, Direction::Sink);
+        if (!track->attach(std::make_shared<Endpoint>(options), budget))
+            throw std::runtime_error("unable to create test sink");
+        return track;
+    };
+    RtcTracks tracks;
+    tracks.audio_rx = make(Format::audio(), false);
+    tracks.video_rx = make(Format::video(640, 360, 25), true);
+    auto engine = prepareGroup(tracks, {}, true, source);
+    if (engine->joinMode(R"({"stream":true,"rtmp":true})", false) != GroupMode::Unified ||
+        engine->joinMode(R"({"stream":true})", false) != GroupMode::Unsupported ||
+        engine->joinMode(R"({"stream":false})", true) != GroupMode::Unsupported ||
+        !engine->startBroadcast(tracks.video_rx)) return false;
+    bool audio = false, video = false;
+    const auto end = Clock::now() + 8s;
+    while ((!audio || !video) && Clock::now() < end) {
+        if (auto pcm = tracks.audio_rx->endpoint()->pull())
+            audio |= pcm->bytes == 960 && std::any_of(pcm->data.begin(), pcm->data.end(),
+                                                        [](auto byte) { return byte != 0; });
+        if (auto frame = tracks.video_rx->endpoint()->pull())
+            video |= frame->video_format.has_value();
+        std::this_thread::sleep_for(5ms);
+    }
+    std::promise<void> invalidated;
+    if (!route->post(route->resource(), [source, &invalidated] { source->stop(); invalidated.set_value(); }))
+        throw std::runtime_error("unable to stop Broadcast fixture");
+    invalidated.get_future().wait();
+    engine->stop();
+    route->close(in::LocalState::TransportTerminal, true);
+    const auto stats = source->stats();
+    return audio && video && stats.not_ready > 0 && stats.edges > 0 && stats.segments > 0 && source->drained();
+}
+
 bool rtcFactorySmoke()
 {
     const RtcTracks tracks{std::make_shared<Track>(Format::audio(), Direction::Source),

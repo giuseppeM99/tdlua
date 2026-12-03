@@ -222,6 +222,10 @@ inline Json request(const RtcRequest &command)
                 {"is_muted", command.muted}, {"is_my_video_enabled", command.video}}},
             {"invite_hash", command.invite_hash}};
     }
+    case Op::StreamEdge: return {{"@type", "getGroupCallStreams"}, {"group_call_id", id}};
+    case Op::StreamPart: return {{"@type", "getGroupCallStreamSegment"}, {"group_call_id", id},
+        {"time_offset", command.time_offset}, {"scale", 0}, {"channel_id", 1},
+        {"video_quality", {{"@type", "groupCallVideoQualityFull"}}}};
     case Op::GetMe: return {{"@type", "getMe"}};
     case Op::CreateConference:
     case Op::JoinConference: {

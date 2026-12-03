@@ -47,6 +47,14 @@ public:
     void joinPayload(std::function<void(std::uint32_t, std::string)> reply) override {
         if (records_->emit_payload) reply(audio_, "local-offer");
     }
+    GroupMode joinMode(const std::string &reply, bool rtmp) const override {
+        if (rtmp && reply == "unified-answer") return GroupMode::Unified;
+        return GroupMode::Rtc;
+    }
+    bool startBroadcast(const std::shared_ptr<Track> &track) override {
+        callbacks_.connection(Connection::Connected);
+        return track && track->direction == Direction::Sink;
+    }
     bool applyJoin(std::string reply) override {
         if (reply != "remote-answer") return false;
         callbacks_.connection(Connection::Connected);
@@ -100,7 +108,7 @@ struct Fixture {
                 callbacks.signal("engine-signal-" + std::to_string(i));
             return result;
         };
-        engines.group = [create](const RtcTracks &tracks, RtcCallbacks callbacks, bool) {
+        engines.group = [create](const RtcTracks &tracks, RtcCallbacks callbacks, bool, std::shared_ptr<BroadcastSource>) {
             return create(tracks, std::move(callbacks));
         };
         engines.conference = [create, records = state->records](const RtcTracks &tracks, RtcCallbacks callbacks,
@@ -118,7 +126,8 @@ struct Fixture {
             [state](const auto &route, const auto &scope, const auto &request, auto limit, auto done) {
                 std::lock_guard lock(state->mutex);
                 const auto id = ++state->sequence;
-                auto waiter = route->admit(id, scope, request.crypto() ? in::Lane::Crypto : in::Lane::Control, request.charge(), limit, std::move(done));
+                auto waiter = route->admit(id, scope, request.broadcast() ? in::Lane::Broadcast :
+                    request.crypto() ? in::Lane::Crypto : in::Lane::Control, request.charge(), limit, std::move(done));
                 if (waiter) state->sent.push_back({id, request});
                 return waiter;
             }, [] {}, std::move(engines));
@@ -126,6 +135,7 @@ struct Fixture {
         if (signal_count > 1) options.update_capacity = 192;
         options.invalidate_media = [owner = controller](const auto &update) { owner->observeCrypto(update); };
         options.lanes[static_cast<std::size_t>(in::Lane::Crypto)] = {12, 2 * 1024 * 1024};
+        options.lanes[static_cast<std::size_t>(in::Lane::Broadcast)] = {3, 3 * (max_stream_part + 4096)};
         options.observe = [owner = controller](const auto &update) { owner->observe(update); };
         options.on_close = [owner = controller](auto) { owner->shutdown(); };
         route = std::make_shared<in::Route>(std::make_shared<in::Budget>(), std::move(options), [] {});
@@ -562,6 +572,37 @@ void groupConference()
     expect(transform(frame, 44, false, 0).empty() && f.empty(), "old hook stays invalid after leave");
 }
 
+void broadcastSession()
+{
+    Fixture f;
+    auto session = f.open(Entry::Join, 9);
+    auto info = std::make_shared<RtcUpdate>();
+    info->group = {9, true, true, false, true, false, false, {}};
+    f.reply(f.take(Op::GetGroup), {in::ReplyKind::Group, 0, {}, info});
+    const auto join = f.take(Op::Join);
+    expect(join.request.muted && !join.request.video, "RTMP join requests only Broadcast RX");
+    f.reply(join, {in::ReplyKind::Text, 0, "unified-answer"});
+    eventually([&] { return session->status().transport == Connection::Connected; }, "Broadcast engine connected");
+    expect(session->status().effective == GroupMode::Unified && !session->status().was_ready,
+           "engine connectivity does not establish Broadcast readiness");
+    expect(session->remoteTracks().size() == 1 && session->remoteTracks().front().participant.owner.id == 0,
+           "one composite video track without a participant identity");
+    auto source = session->broadcast();
+    auto onset = source->request(0, [](auto) {});
+    f.reply(f.take(Op::StreamEdge), {in::ReplyKind::StreamEdge, 1730000000000LL});
+    eventually([&] { return source->stats().edges == 1; }, "live edge measured");
+    expect(!session->status().was_ready, "live edge is not a segment");
+    const auto cancel = source->request(1730000000000LL, [](auto) {});
+    const auto part = f.take(Op::StreamPart);
+    expect(part.request.call_id == 9 && part.request.time_offset == 1730000000000LL, "pinned part coordinates");
+    expect(f.controller->close(session), "close Broadcast viewer");
+    f.reply(f.take(Op::Leave), {in::ReplyKind::Ok});
+    expect(!session->drained(), "Broadcast leave retains pending segment");
+    f.reply(part, {in::ReplyKind::Bytes, 0, "late"});
+    eventually([&] { return session->drained(); }, "Broadcast closes and drains");
+    expect(source->stats().segments == 0 && f.empty(), "no stale media and no administrative end");
+}
+
 } // namespace
 
 bool rtcControlledSmoke()
@@ -574,6 +615,7 @@ bool rtcControlledSmoke()
     groupRtc();
     groupPresentation();
     groupConference();
+    broadcastSession();
     return true;
 }
 } // namespace tdlua::media

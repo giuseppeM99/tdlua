@@ -454,16 +454,12 @@ TDLUA_MODULE_API int luaopen_tdlua(lua_State *L)
     lua_pushboolean(L, 0);
 #endif
     lua_setfield(L, -2, "available");
-    for (const char *feature : {"private", "group_rtc", "presentation", "e2e"}) {
+    for (const char *feature : {"private", "group_rtc", "presentation", "e2e", "broadcast"}) {
 #ifdef TDLUA_MEDIA_ENABLED
         lua_pushboolean(L, 1);
 #else
         lua_pushboolean(L, 0);
 #endif
-        lua_setfield(L, -2, feature);
-    }
-    for (const char *feature : {"broadcast"}) {
-        lua_pushboolean(L, 0);
         lua_setfield(L, -2, feature);
     }
     lua_setfield(L, -2, "media");

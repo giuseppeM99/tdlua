@@ -204,6 +204,18 @@ class NativeSource final : public tdlua::receiver::Source<NativeResponse>,
             reply.kind = in::ReplyKind::Empty;
             break;
 #ifdef TDLUA_MEDIA_ENABLED
+        case api::groupCallStreams::ID: {
+            reply.kind = in::ReplyKind::StreamEdge;
+            const auto &streams = static_cast<const api::groupCallStreams &>(object).streams_;
+            if (streams.size() <= 32)
+                for (const auto &stream : streams) {
+                    if (!stream || stream->channel_id_ != 1) continue;
+                    const auto edge = stream->time_offset_;
+                    if (edge > 2000 && edge < 9007199254740992LL)
+                        reply.number = reply.number ? std::min(reply.number, edge) : edge;
+                }
+            break;
+        }
         case api::data::ID:
             reply.kind = in::ReplyKind::Bytes;
             copyText(static_cast<const api::data &>(object).data_, limit, reply);
@@ -477,7 +489,8 @@ std::shared_ptr<in::Waiter> NativeRuntime::sendRtc(
     int client, const std::shared_ptr<in::Route> &route, const in::Route::Resource &resource,
     const tdlua::media::RtcRequest &request, std::size_t limit, in::Route::Continuation continuation)
 {
-    return engine_.sendInternal(*lifecycle_, client, route, resource, request.crypto() ? in::Lane::Crypto : in::Lane::Control,
+    return engine_.sendInternal(*lifecycle_, client, route, resource, request.broadcast() ? in::Lane::Broadcast :
+        request.crypto() ? in::Lane::Crypto : in::Lane::Control,
         {request.charge(), limit}, std::move(continuation), [&](std::uint64_t id) {
             auto function = tdlua::media::native_rtc::request(request);
             return [this, client, id, function = std::move(function)]() mutable {

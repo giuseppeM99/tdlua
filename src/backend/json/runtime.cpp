@@ -183,9 +183,23 @@ class JsonSource final : public tdlua::receiver::Source<json>,
             if (length == text.size()) reply.kind = in::ReplyKind::Integer;
         }
 #ifdef TDLUA_MEDIA_ENABLED
-        else if (type == "data") {
+        else if (type == "groupCallStreams") {
+            namespace rtc = tdlua::media::json_rtc;
+            reply.kind = in::ReplyKind::StreamEdge;
+            const auto &streams = rtc::field(item.value, "streams");
+            if (streams.is_array() && streams.size() <= 32)
+                for (const auto &stream : streams) {
+                    if (rtc::number(stream, "channel_id") != 1) continue;
+                    const auto edge = rtc::number(stream, "time_offset");
+                    if (edge > 2000 && edge < 9007199254740992LL)
+                        reply.number = reply.number ? std::min(reply.number, edge) : edge;
+                }
+        } else if (type == "data") {
             reply.kind = in::ReplyKind::Bytes;
+            const auto start = in::Waiter::Clock::now();
             reply.text = tdlua::media::json_rtc::decode(item.value, "data", limit);
+            reply.decode_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                in::Waiter::Clock::now() - start).count();
         } else if (type == "user") {
             reply.kind = in::ReplyKind::Integer;
             reply.number = tdlua::media::json_rtc::number(item.value, "id");
@@ -494,7 +508,8 @@ std::shared_ptr<in::Waiter> JsonRuntime::sendRtc(
     int client, const std::shared_ptr<in::Route> &route, const in::Route::Resource &resource,
     const tdlua::media::RtcRequest &request, std::size_t limit, in::Route::Continuation continuation)
 {
-    return engine_.sendInternal(*lifecycle_, client, route, resource, request.crypto() ? in::Lane::Crypto : in::Lane::Control,
+    return engine_.sendInternal(*lifecycle_, client, route, resource, request.broadcast() ? in::Lane::Broadcast :
+        request.crypto() ? in::Lane::Crypto : in::Lane::Control,
         {request.charge(), limit}, std::move(continuation), [&](std::uint64_t id) {
             auto value = tdlua::media::json_rtc::request(request);
             value["@extra"] = {{"__tdlua_internal_id", std::to_string(id)}};

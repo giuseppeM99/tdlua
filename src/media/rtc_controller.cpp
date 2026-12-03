@@ -33,6 +33,12 @@ std::shared_ptr<ConferenceCrypto> Participation::crypto() const
     return crypto_;
 }
 
+std::shared_ptr<BroadcastSource> Participation::broadcast() const
+{
+    std::lock_guard lock(mutex_);
+    return broadcast_;
+}
+
 bool Participation::drained() const
 {
     const auto state = status();
@@ -43,7 +49,8 @@ bool Participation::drained() const
         screen_stopped = !presentation_ || presentation_->status().engine_stopped;
     }
     const auto context = crypto();
-    return (!context || context->drained()) && screen_stopped && (state.phase == Phase::Closed || state.phase == Phase::Failed) &&
+    const auto source = broadcast();
+    return (!source || source->drained()) && (!context || context->drained()) && screen_stopped && (state.phase == Phase::Closed || state.phase == Phase::Failed) &&
            state.engine_stopped && (!route || !route->hasPending(scope_)) && media->drained();
 }
 
@@ -232,10 +239,17 @@ void RtcController::inspectGroup(const Call &call)
         }
         const auto &group = reply.rtc->group;
         if (group.id != target->status().id || !group.active || !group.video_chat ||
-            group.live_story || group.rtmp || group.joined || group.need_rejoin) {
+            group.live_story || group.joined || group.need_rejoin) {
             closeOnRoute(target, "unsupported video chat or participation already exists");
             return;
         }
+        const bool has_source = (target->tracks_.audio_tx && target->tracks_.audio_tx->endpoint()) ||
+            (target->tracks_.video_tx && target->tracks_.video_tx->endpoint()) || target->options.video;
+        if (group.rtmp && (target->options.mode == GroupMode::Rtc || has_source)) {
+            closeOnRoute(target, "livestream participation requires Broadcast RX");
+            return;
+        }
+        target->rtmp_ = group.rtmp;
         prepareGroupEngine(target);
     });
     if (!waiter) closeOnRoute(call, "getGroupCall rejected locally");
@@ -285,7 +299,26 @@ void RtcController::prepareGroupEngine(const Call &call)
                 [context](const auto &bytes, auto user, auto encrypt, auto prefix) {
                     return context->transform(bytes, user, encrypt, prefix);
                 });
-        } else call->engine_ = engines_.group(call->tracks_, callbacks(call), call->options.muted);
+        } else {
+            auto route = route_.lock();
+            if (!route) throw std::runtime_error("missing Broadcast route");
+            auto source = std::make_shared<BroadcastSource>(route, sender_, call->status().id,
+                [owner = weak_from_this(), weak = std::weak_ptr(call)](bool fatal) {
+                    if (auto controller = owner.lock()) if (auto session = weak.lock())
+                        controller->broadcastEvent(session, fatal);
+                });
+            {
+                std::lock_guard lock(call->mutex_);
+                call->broadcast_ = source;
+            }
+            auto tracks = call->tracks_;
+            if (call->rtmp_ || call->options.mode == GroupMode::Unified) {
+                tracks.audio_tx.reset();
+                tracks.video_tx.reset();
+            }
+            call->engine_ = engines_.group(tracks, callbacks(call),
+                call->rtmp_ || call->options.mode == GroupMode::Unified || call->options.muted, std::move(source));
+        }
         call->engine_->joinPayload([self = weak_from_this(), weak = std::weak_ptr(call)]
                                    (std::uint32_t audio, std::string payload) {
             if (auto owner = self.lock()) if (auto session = weak.lock()) {
@@ -339,14 +372,54 @@ void RtcController::bindConference(const Call &call, int id, std::string payload
     else closeOnRoute(call, "TDLib conference state request rejected locally");
 }
 
+void RtcController::broadcastEvent(const Call &call, bool fatal)
+{
+    if (call->closing_) return;
+    if (fatal) closeOnRoute(call, "Broadcast TDLib subscription or segment validation failed");
+    else handleEngineState(call, call->status().transport);
+}
+
+void RtcController::activateBroadcast(const Call &call)
+{
+    if (call->options.mode == GroupMode::Rtc || call->options.video ||
+        (call->tracks_.audio_tx && call->tracks_.audio_tx->endpoint()) ||
+        (call->tracks_.video_tx && call->tracks_.video_tx->endpoint())) {
+        closeOnRoute(call, "Broadcast RX cannot use RTC source attachments");
+        return;
+    }
+    if (call->tracks_.audio_tx) call->media->retire(call->tracks_.audio_tx);
+    if (call->tracks_.video_tx) call->media->retire(call->tracks_.video_tx);
+    auto video = call->tracks_.video_rx;
+    if (!video) {
+        video = call->media->add(Format::video(640, 360, 25), Direction::Sink);
+        std::lock_guard lock(call->mutex_);
+        call->remote_tracks_.push_back({{}, video});
+    }
+    if (!call->engine_->startBroadcast(video) || !call->media->start()) {
+        closeOnRoute(call, "unified Broadcast startup failed");
+        return;
+    }
+    change(call, [](auto &s) { s.effective = GroupMode::Unified; s.phase = Phase::Active; s.muted = true; });
+}
+
 void RtcController::activateGroup(const Call &call, const std::string &payload)
 {
     try {
+        const auto mode = call->engine_->joinMode(payload, call->rtmp_);
+        change(call, [mode](auto &s) { s.negotiated = mode; });
+        if (mode == GroupMode::Unified && call->status().kind == RtcKind::Group) {
+            activateBroadcast(call);
+            return;
+        }
+        if (mode != GroupMode::Rtc || call->options.mode == GroupMode::Unified || call->tracks_.video_rx) {
+            closeOnRoute(call, "negotiated group transport or RX configuration unsupported");
+            return;
+        }
         if (!call->engine_->applyJoin(payload) || !call->media->start()) {
             closeOnRoute(call, "RTC join response could not be applied");
             return;
         }
-        change(call, [](auto &s) { s.phase = Phase::Active; });
+        change(call, [](auto &s) { s.effective = GroupMode::Rtc; s.phase = Phase::Active; });
         RtcRequest list{Op::LoadParticipants};
         list.call_id = call->status().id;
         send(call, list, 1024, [](const Call &, auto, const auto &) {});
@@ -374,7 +447,7 @@ void RtcController::join(const Call &call, std::uint32_t audio, std::string payl
     request.audio = audio;
     call->main_audio_ = audio;
     request.payload = std::move(payload);
-    request.muted = call->options.muted;
+    request.muted = call->options.muted || call->rtmp_ || call->options.mode == GroupMode::Unified;
     request.video = call->options.video;
     call->opening_ = true;
     call->opening_request_ = send(call, request, max_join_payload, [this, conference](const Call &target, auto outcome, const auto &reply) {
@@ -535,7 +608,9 @@ void RtcController::handleEngineState(const Call &call, Connection connection)
     if (connection == Connection::Connected && call->first_connected_ == Clock::time_point{})
         call->first_connected_ = Clock::now();
     const auto context = call->crypto();
-    const bool ready = connection == Connection::Connected && (!context || context->available());
+    const bool unified = call->status().effective == GroupMode::Unified;
+    const bool ready = connection == Connection::Connected && (!context || context->available()) &&
+        (!unified || call->broadcast()->stats().segments != 0);
     change(call, [connection, ready](auto &s) {
         s.transport = connection;
         if (ready && s.phase == Phase::Active) s.was_ready = true;
@@ -625,6 +700,9 @@ void RtcController::observe(const in::Update &update)
     }
     if (update.kind == in::UpdateKind::GroupCall) {
         if (!data.group.active) closeOnRoute(call, {}, true);
+        else if (call->owns_remote_ && call->status().kind == RtcKind::Group &&
+                 (!data.group.video_chat || data.group.live_story || data.group.rtmp != call->rtmp_))
+            closeOnRoute(call, "TDLib video chat transport changed; explicit participation required");
         else if (call->status().kind == RtcKind::Conference &&
                  (data.group.video_chat || data.group.rtmp || data.group.live_story))
             closeOnRoute(call, "TDLib conference mode changed");
@@ -634,7 +712,7 @@ void RtcController::observe(const in::Update &update)
             closeOnRoute(call, {}, true);
         else if (data.group.joined) call->joined_seen_ = true;
     } else if (update.kind == in::UpdateKind::GroupParticipant) {
-        if (call->closing_) return;
+        if (call->closing_ || call->status().effective == GroupMode::Unified) return;
         const auto &participant = data.participant;
         if (!participant.owner.id) return;
         if (participant.self) {
@@ -725,7 +803,7 @@ bool RtcController::subscription(const Call &call, const std::shared_ptr<Track> 
                                  std::optional<VideoSubscription::Quality> quality)
 {
     return post(call, [self = shared_from_this(), call, track, quality] {
-        if (call->closing_ || !call->engine_) return;
+        if (call->closing_ || !call->engine_ || call->status().effective == GroupMode::Unified) return;
         {
             std::lock_guard lock(call->mutex_);
             auto &tracks = call->remote_tracks_;
@@ -828,7 +906,7 @@ void RtcController::beginPresentation(const Call &call, const Screen &screen)
 {
     const auto parent = call->status();
     const auto &self = call->self_;
-    if (call->closing_ || parent.kind != RtcKind::Group || parent.phase != Phase::Active ||
+    if (call->closing_ || parent.kind != RtcKind::Group || parent.phase != Phase::Active || parent.effective == GroupMode::Unified ||
         parent.transport != Connection::Connected || !call->owns_remote_ ||
         !self || !self->present || !call->main_audio_ || self->audio != call->main_audio_ ||
         self->screen_audio || !self->screen_endpoint.empty()) {
@@ -1026,6 +1104,7 @@ void RtcController::stopEngine(const Call &call)
 {
     call->accepts_engine_events_ = false;
     if (auto context = call->crypto()) context->invalidate();
+    if (auto source = call->broadcast()) source->stop();
     call->outgoing_signals_.clear();
     call->outgoing_signal_bytes_ = 0;
     call->media->stop();

@@ -40,12 +40,13 @@ struct Update {
 };
 
 struct GetOption { std::string name; };
-enum class ReplyKind { Error, Text, Integer, Boolean, Empty, Unsupported, Oversize, Ok, CallId, Group, GroupInfo, Bytes };
+enum class ReplyKind { Error, Text, Integer, Boolean, Empty, Unsupported, Oversize, Ok, CallId, Group, GroupInfo, Bytes, StreamEdge };
 struct Reply {
     ReplyKind kind = ReplyKind::Unsupported;
     std::int64_t number = 0;
     std::string text;
     std::shared_ptr<const media::RtcUpdate> rtc;
+    std::uint64_t decode_us = 0;
 };
 
 enum class Outcome { Pending, Completed, Timeout, Revoked, Rejected, Ambiguous };
@@ -81,7 +82,7 @@ public:
         return reply_;
     }
 
-    Reply takeReply()
+    Reply takeReply() const
     {
         std::lock_guard<std::mutex> lock(mutex_);
         return std::move(reply_);
@@ -103,7 +104,7 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable changed_;
     Outcome state_ = Outcome::Pending;
-    Reply reply_;
+    mutable Reply reply_;
     Clock::time_point completed_;
 };
 

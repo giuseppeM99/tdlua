@@ -88,7 +88,7 @@ struct RtcUpdate {
 
 // Engine parameters are marshalled only at the two TDLib transport edges.
 struct RtcRequest {
-    enum class Op { Create, Accept, Signal, Discard, GetGroup, Join, Leave, LoadParticipants, StartPresentation, StopPresentation, GetMe, CreateConference, JoinConference, Encrypt, Decrypt };
+    enum class Op { Create, Accept, Signal, Discard, GetGroup, Join, Leave, LoadParticipants, StartPresentation, StopPresentation, GetMe, CreateConference, JoinConference, Encrypt, Decrypt, StreamEdge, StreamPart };
     Op op;
     int call_id = 0;
     std::int64_t user = 0;
@@ -99,6 +99,8 @@ struct RtcRequest {
     int duration = 0;
     std::string payload, invite_hash;
     int prefix = 0;
+    std::int64_t time_offset = 0;
+    bool broadcast() const noexcept { return op == Op::StreamEdge || op == Op::StreamPart; }
     std::int64_t chat_id = 0, message_id = 0;
     bool crypto() const noexcept { return op == Op::Encrypt || op == Op::Decrypt; }
     std::size_t charge() const noexcept {
@@ -108,6 +110,7 @@ struct RtcRequest {
     }
 };
 
+inline constexpr std::size_t max_stream_part = 1024 * 1024;
 inline constexpr std::size_t max_members = 256;
 inline constexpr std::size_t max_invite_link = 2048;
 inline constexpr std::size_t max_crypto_frame = 256 * 1024;
