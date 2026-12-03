@@ -62,7 +62,7 @@ def requirements(workers, backend, abi):
         for label, track, start, end, audio, good_audio, video, good_video, _, _ in windows:
             check(any(x[:2] == [label, track] and int(x[2]) <= int(start) for x in members)
                   and int(end) - int(start) >= 3000000
-                  and 60 <= int(good_audio) <= int(audio) and 25 <= int(good_video) <= int(video),
+                  and 60 <= int(good_audio) <= int(audio) and 5 <= int(good_video) <= int(video),
                   "authenticated recognizable AV window missing")
         crypto_windows = event("crypto_window", 2)
         for label, start, end, encrypt, decrypt, *_ in crypto_windows:

@@ -159,7 +159,7 @@ local function setup()
         api_hash = setting("API_HASH"), database_encryption_key = setting("DB_KEY"),
         use_message_database = true, use_secret_chats = false,
         system_language_code = "en", device_model = "TDLua RTC review",
-        application_version = "0.6.4", system_version = "Linux"}
+        application_version = t.version, system_version = "Linux"}
     assert(answer and answer._ == "ok", "TDLib parameters rejected")
     state = td{_="getAuthorizationState"}
     assert(state, "TDLib authorization state unavailable")

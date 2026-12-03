@@ -32,6 +32,13 @@ option(TDLUA_BUILD_CABI_REAL_HOST "Build the opt-in real-TDLib C ABI host test" 
 set(TDLUA_CQUEUES_PREFIX "" CACHE STRING
     "Install prefix containing cqueues for the cqueues readiness test")
 option(TDLUA_MEDIA "Build the optional local media runtime and pinned native adapters" OFF)
+option(TDLUA_LINUX_RELEASE "Build a Linux ELF release artifact without external TDLib or libav DSOs" OFF)
+if(TDLUA_LINUX_RELEASE)
+  if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    message(FATAL_ERROR "TDLUA_LINUX_RELEASE is an ELF build profile")
+  endif()
+  set(CMAKE_SKIP_INSTALL_RPATH TRUE)
+endif()
 option(TDLUA_BUNDLED_TDLIB "Build the TDLib copy in the td subdirectory" ON)
 set(TDLUA_TDLIB_CODEGEN_BUILD_DIR "" CACHE PATH
     "Existing bundled TDLua build containing TDLib native codec tools (required for native builds with TDLUA_BUNDLED_TDLIB=OFF)")
@@ -151,6 +158,9 @@ if(TDLUA_TD_STATIC)
 endif()
 
 set(_tdlua_json_static "${TDLUA_JSON_STATIC}")
+if(TDLUA_LINUX_RELEASE AND _tdlua_backend STREQUAL "json")
+  set(_tdlua_json_static ON)
+endif()
 if(DEFINED _tdlua_legacy_json_static)
   set(_tdlua_json_static ON)
 endif()
@@ -722,6 +732,11 @@ endif()
 
 
 set_target_properties(tdlua PROPERTIES PREFIX "")
+if(TDLUA_LINUX_RELEASE AND NOT TDLUA_BUILD_TESTS)
+  set(_tdlua_exports "${CMAKE_CURRENT_SOURCE_DIR}/cmake/linux-exports.map")
+  set_property(TARGET tdlua APPEND PROPERTY LINK_DEPENDS "${_tdlua_exports}")
+  target_link_options(tdlua PRIVATE "LINKER:--version-script,${_tdlua_exports}")
+endif()
 if(_tdlua_backend STREQUAL "native")
   # The native backend is tied to the TDLib C++ ABI and is always static.
   target_link_libraries(tdlua PRIVATE Td::TdStatic)
@@ -854,6 +869,8 @@ install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/include/tdlua/host/readiness_c.h"
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/tdlua/host")
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE"
     DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/tdlua")
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/base64/LICENSE"
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/tdlua" RENAME base64-LICENSE.txt)
 # TDLib ends up inside the module for both backends: statically from the bundle
 # with TDLUA_BUNDLED_TDLIB=ON, and statically from an external Td package with
 # TDLUA_BUNDLED_TDLIB=OFF. Its license therefore ships with every install, and

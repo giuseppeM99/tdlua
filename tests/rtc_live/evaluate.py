@@ -127,9 +127,10 @@ def validate_worker(rows, family, role, backend, abi, fail):
     cleanup = {phase: get("cleanup", phase) for phase in cleanup_phases}
     for phase, row in cleanup.items():
         sample = av["group-rejoin"] if family == "group" and role == "A" else av[phase]
-        response = "ok" if family == "group" or role == "A" else "none"
+        replies = {"ok"} if family == "group" or role == "A" else {"ok", "none"}
         observed = "private_discarded" if family == "private" else "group_left_active"
-        if row and row[1:6] != ("true", "true", response, "confirmed", observed):
+        if row and (row[1:3] != ("true", "true") or row[3] not in replies or
+                    row[4:6] != ("confirmed", observed)):
             fail(f"{phase} cleanup unconfirmed")
         if row and (sample and row[6] < sample[3] or client and client[2] < row[6]):
             fail(f"{phase} cleanup outside lifecycle")

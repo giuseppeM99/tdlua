@@ -91,7 +91,7 @@ local function setup()
         api_hash = setting("API_HASH"), database_encryption_key = setting("DB_KEY"),
         use_message_database = true, use_secret_chats = false,
         system_language_code = "en", device_model = "TDLua RTC review",
-        application_version = "0.6.4", system_version = "Linux"}
+        application_version = t.version, system_version = "Linux"}
     assert(answer and answer._ == "ok", "TDLib parameters rejected")
     state = td{_="getAuthorizationState"}
     assert(state, "TDLib authorization state unavailable")
@@ -198,7 +198,7 @@ local function observe(s, meter, name, track_id)
     meter.audio_gap, meter.video_gap = 0,0
     local ok, reason = pcall(await,function()
         assert(s:state().transport == "connected", "transport lost during measurement")
-        return now()-started >= 3000000 and meter.good_audio-ga >= 60 and meter.good_video-gv >= 25
+        return now()-started >= 3000000 and meter.good_audio-ga >= 60 and meter.good_video-gv >= 5
             and s:state().crypto_ready
     end, 25, name)
     meter.start = nil

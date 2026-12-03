@@ -439,3 +439,12 @@ contract, including `stall_after` and `driver:progress()`, is in
 The versioned LuaRocks specifications live in `rockspecs/`; the optional
 `tdlua_eventloop` rock keeps the `tdlua >= 0.6.0` dependency and never adds an
 event-loop dependency to the core rock.
+
+## Media release candidate
+
+The proposed 0.7.0 release adds optional Private RTC, Group RTC, video-only
+presentation, E2E conferencing and unified Broadcast reception. See
+[Audio and video](MEDIA.md) for the Lua API and [Linux release builds](BUILD-LINUX.md)
+for the media SDK and install steps. The core profile keeps the TDLib and
+scheduler interfaces and can still be built without the media dependencies.
+The published 0.6.4 instructions above remain applicable to that release.

@@ -1,0 +1,7 @@
+{
+    global:
+        luaopen_tdlua;
+        tdlua_readiness_*;
+    local:
+        *;
+};

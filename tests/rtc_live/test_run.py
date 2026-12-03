@@ -87,6 +87,16 @@ class LiveRunnerTest(unittest.TestCase):
                                data.replace("confirmed group_left_active", "uncertain group_left_active"))
         self.assertIn("B: group-first cleanup unconfirmed", result["errors"])
 
+    def test_peer_discard_reply_can_race_remote_terminal(self):
+        def changed(role, data, reply, observed="private_discarded"):
+            if role == "A":
+                return data
+            return data.replace("none confirmed private_discarded", f"{reply} confirmed {observed}")
+        self.assertEqual(self.campaign(transform=lambda role, data: changed(role, data, "ok"))["verdict"], "PASS")
+        for reply, observed in (("pending", "private_discarded"), ("ok", "unverified")):
+            result = self.campaign(transform=lambda role, data: changed(role, data, reply, observed))
+            self.assertIn("B: private-2 cleanup unconfirmed", result["errors"])
+
     def test_client_close_reply_and_terminal_required(self):
         for row in ("client error true", "client ok false"):
             with self.subTest(row=row):

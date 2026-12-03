@@ -2,6 +2,13 @@
 <!-- SPDX-License-Identifier: BSD-3-Clause -->
 
 # Changelog
+## 0.7.0 (candidate)
+
+- Optional Private RTC, Group RTC, presentation, E2E conferencing and unified Broadcast reception.
+- Common media resources and callback integration for JSON and native backends.
+- Linux x86_64 release profile with a pinned FFmpeg decoder SDK.
+- Raw TDLib calls and core-only builds remain available.
+
 
 ## 0.6.4
 

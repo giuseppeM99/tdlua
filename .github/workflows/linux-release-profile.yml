@@ -1,0 +1,53 @@
+name: Linux release profile
+
+on:
+  workflow_dispatch:
+    inputs:
+      backend:
+        type: choice
+        options: [json, native]
+        required: true
+      profile:
+        type: choice
+        options: [core, media]
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    # The runner supplies a revision-pinned compatible SDK under /opt/tdlua-sdk.
+    runs-on: [self-hosted, linux, x64, tdlua-sdk]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Configure and package
+        shell: bash
+        env:
+          TDLUA_TD_CMAKE_DIR: /opt/tdlua-sdk/td/lib/cmake/Td
+          TDLUA_TG_OWT_CMAKE_DIR: /opt/tdlua-sdk/owt/lib/cmake/tg_owt
+          TDLUA_TGCALLS_SOURCE_DIR: /opt/tdlua-sdk/source/tgcalls
+          TDLUA_TG_OWT_SOURCE_DIR: /opt/tdlua-sdk/source/tg_owt
+          TDLUA_FFMPEG_ROOT: /opt/tdlua-sdk/ffmpeg-lgpl
+          BACKEND: ${{ inputs.backend }}
+          PROFILE: ${{ inputs.profile }}
+        run: |
+          set -euo pipefail
+          abi=5.2
+          if [[ $BACKEND == native ]]; then
+            abi=5.3
+            export TDLUA_TDLIB_CODEGEN_BUILD_DIR="$RUNNER_TEMP/tdlua-codegen"
+            cmake -S . -B "$TDLUA_TDLIB_CODEGEN_BUILD_DIR" -G Ninja \
+              -DTDLUA_BACKEND=native -DTDLUA_BUNDLED_TDLIB=ON -DTDLUA_LUA_VERSION=5.3
+            cmake --build "$TDLUA_TDLIB_CODEGEN_BUILD_DIR" --target tl-parser tdtl
+          fi
+          tools/release/configure-linux.sh . "$RUNNER_TEMP/tdlua-build" "$BACKEND" "$abi" "$PROFILE" TESTS_OFF
+          cmake --build "$RUNNER_TEMP/tdlua-build" --target tdlua
+          tools/release/package-linux.sh "$RUNNER_TEMP/tdlua-build" release-notes/v0.7.0.md \
+            /opt/tdlua-sdk/INVENTORY.md "$RUNNER_TEMP/tdlua-$BACKEND-$PROFILE.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tdlua-${{ inputs.backend }}-${{ inputs.profile }}
+          path: ${{ runner.temp }}/tdlua-*.tar.gz

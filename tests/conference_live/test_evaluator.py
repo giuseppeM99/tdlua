@@ -29,6 +29,7 @@ def verify(directory):
         ("B", "crypto", 3, 11, "1"),
         ("B", "leave", 1, 5, "unverified"),
         ("B", "av", 1, 7, "0"),
+        ("B", "av", 1, 7, "4"),
     ):
         changed = copy.deepcopy(evidence)
         changed[role][name][row][field] = invalid
@@ -37,7 +38,7 @@ def verify(directory):
         log = Path(tmp) / "worker.stdout"
         log.write_text("RTC_EVIDENCE member initial 1 2\nRTC_EVIDENCE member invalid secret\n")
         assert runner.rows(log) == {"member": [["initial", "1", "2"]]}
-    print(f"PASS {backend} evaluator: positive ledger, 11 rejection checks and allowlist")
+    print(f"PASS {backend} evaluator: positive ledger, 12 rejection checks and allowlist")
 
 
 if __name__ == "__main__":

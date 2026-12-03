@@ -64,6 +64,11 @@ if grep -qF 'tdlua_eventloop-0.6.3-1.rockspec' "$notes"; then
     fail "release notes still reference the 0.6.3 event-loop rockspec"
 fi
 
+if [ "$base_version" = 0.7.0 ]; then
+    for section in         '## Highlights' '## What is new' '## Runtime prerequisites'         '## Known limitations' '## Licenses' 'TDLib 1.8.71'         'Unified Broadcast' 'E2E' 'RTMPS' 'relinking'; do
+        grep -qF "$section" "$notes" || fail "release notes missing: $section"
+    done
+else
 # The public body must contain the sections and limits that the release
 # contract promises. The first list is inherited from the 0.6.0 contract and
 # must keep holding; the second records the optional Copas surface added in
@@ -165,6 +170,8 @@ for section in \
     'rockspecs/tdlua_eventloop-0.6.4-1.rockspec'; do
     grep -qF "$section" "$notes" || fail "release notes missing: $section"
 done
+
+fi
 
 # Lua 5.5.0 is linked statically into the Linux x86_64 Lua 5.5 modules. The
 # notice must be the full MIT notice, not just a version string.

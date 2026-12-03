@@ -136,13 +136,16 @@ local function cleanup(entry)
             await(function() return discarded[s:id()] end, 6, "TDLib private terminal update")
             observed = "private_discarded"
         end
-        local expected = entry.closer and "ok" or "none"
-        assert(state.engine_stopped and state.remote_cleanup == "confirmed" and state.close_reply == expected
+        local reply_confirmed = state.close_reply == "ok" or
+            (family == "private" and not entry.closer and state.close_reply == "none")
+        assert(state.engine_stopped and state.remote_cleanup == "confirmed" and reply_confirmed
             and observed ~= "unverified", "session cleanup uncertain")
     end)
     local state = s:state()
     report("cleanup",entry.label,state.engine_stopped,s:drained(),state.close_reply,
         state.remote_cleanup,observed,now())
+    io.stderr:write(string.format("RTC_CLEANUP %s lifecycle=%s reply=%s remote=%s observed=%s\n",
+        entry.label,state.lifecycle,state.close_reply,state.remote_cleanup,observed))
     if not ok then io.stderr:write(tostring(problem), "\n") end
     entry.verified = ok
     return ok
@@ -159,7 +162,7 @@ local function setup()
         api_hash = setting("API_HASH"), database_encryption_key = setting("DB_KEY"),
         use_message_database = true, use_secret_chats = false,
         system_language_code = "en", device_model = "TDLua RTC review",
-        application_version = "0.6.4", system_version = "Linux"}
+        application_version = t.version, system_version = "Linux"}
     assert(answer and answer._ == "ok", "TDLib parameters rejected")
     state = td{_="getAuthorizationState"}
     assert(state, "TDLib authorization state unavailable")
@@ -250,7 +253,7 @@ local function observe(s, meter, name, track_id)
     meter.luma_min, meter.luma_max = nil, nil
     local ok, reason = pcall(await,function()
         assert(s:state().transport == "connected", "transport lost during measurement")
-        return meter.good_audio-ga >= 20 and meter.good_video-gv >= 5
+        return now()-started >= 3000000 and meter.good_audio-ga >= 20 and meter.good_video-gv >= 5
     end, 25, name)
     meter.start = nil
     local stats = s:stats()

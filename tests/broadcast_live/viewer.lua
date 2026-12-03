@@ -55,7 +55,7 @@ local function account_setup(chat)
     end,{concurrent=false})
     expected(td{_="setTdlibParameters",database_directory=env("I6_DB"),api_id=tonumber(env("C14_API_ID")),
         api_hash=env("C14_API_HASH"),system_language_code="en",device_model="TDLua Broadcast review",
-        application_version="0.6.4",use_message_database=false,use_secret_chats=false},"ok")
+        application_version=t.version,use_message_database=false,use_secret_chats=false},"ok")
     await(function()
         local state=td{_="getAuthorizationState"}._
         assert(state=="authorizationStateWaitTdlibParameters" or state=="authorizationStateReady",
