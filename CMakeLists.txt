@@ -869,8 +869,6 @@ install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/include/tdlua/host/readiness_c.h"
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/tdlua/host")
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE"
     DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/tdlua")
-install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/base64/LICENSE"
-    DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/tdlua" RENAME base64-LICENSE.txt)
 # TDLib ends up inside the module for both backends: statically from the bundle
 # with TDLUA_BUNDLED_TDLIB=ON, and statically from an external Td package with
 # TDLUA_BUNDLED_TDLIB=OFF. Its license therefore ships with every install, and
