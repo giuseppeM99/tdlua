@@ -3,6 +3,9 @@
 
 
 #pragma once
+#ifdef TDLUA_MEDIA_ENABLED
+#include "tdlua/media/binding.h"
+#endif
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -62,6 +65,9 @@ private:
     lua_State *lua_ = nullptr;
     std::uint64_t owner_ = 0;
     std::shared_ptr<tdlua::internal::OwnerObserver> internal_observer_;
+#ifdef TDLUA_MEDIA_ENABLED
+    std::shared_ptr<tdlua::media::LuaMedia> media_;
+#endif
     tdlua::Transport<nlohmann::json, nlohmann::json> injected_transport_ = {nullptr, nullptr};
 #ifdef TDLUA_TESTING
     std::size_t test_generic_interest_depth_ = 0;
@@ -141,6 +147,9 @@ public:
     bool setInternalStateObserver(
         std::shared_ptr<tdlua::internal::Route> route,
         tdlua::internal::OwnerObserver::Callback callback);
+#ifdef TDLUA_MEDIA_ENABLED
+    int pushMedia(lua_State *L);
+#endif
     void drainPump();
 
     // GC fallback: bounded, callback-free teardown using the existing receiver.

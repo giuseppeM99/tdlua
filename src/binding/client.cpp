@@ -6,8 +6,14 @@
 #include "tdlua/common/module_residency.h"
 #ifdef TDLUA_JSON_BACKEND
 #include "tdlua/backend/json/runtime.h"
+#ifdef TDLUA_MEDIA_ENABLED
+#include "tdlua/backend/json/client.h"
+#endif
 #elif defined(TDLUA_NATIVE_BACKEND)
 #include "tdlua/backend/native/runtime.h"
+#ifdef TDLUA_MEDIA_ENABLED
+#include "tdlua/backend/native/client.h"
+#endif
 #endif
 
 namespace {
@@ -299,11 +305,30 @@ static int tdclient_ref(lua_State *L)
     });
 }
 
+static int tdclient_media(lua_State *L)
+{
+#ifdef TDLUA_MEDIA_ENABLED
+    return tdlua_binding::protected_call(L, [&]() -> int {
+        auto handle = client(L);
+        if (!handle) throw std::runtime_error("tdlua: invalid client");
+#ifdef TDLUA_JSON_BACKEND
+        return static_cast<TDLua *>(handle)->pushMedia(L);
+#else
+        return static_cast<NativeTDLua *>(handle)->pushMedia(L);
+#endif
+    });
+#else
+    lua_pushnil(L);
+    lua_pushliteral(L, "media_disabled");
+    return 2;
+#endif
+}
 static luaL_Reg methods[] = {
     {"receive", tdclient_receive},
     {"poll", tdclient_poll},
     {"loop", tdclient_loop},
     {"readiness", tdclient_readiness},
+    {"media", tdclient_media},
     {"send", tdclient_send},
     {"execute", tdclient_execute},
     {"_execute", tdclient_rawexecute},
@@ -395,7 +420,22 @@ TDLUA_MODULE_API int luaopen_tdlua(lua_State *L)
     lua_newtable(L);
     lua_pushboolean(L, 1);
     lua_setfield(L, -2, "on_complete");
+    lua_newtable(L);
+#ifdef TDLUA_MEDIA_ENABLED
+    lua_pushboolean(L, 1);
+#else
+    lua_pushboolean(L, 0);
+#endif
+    lua_setfield(L, -2, "available");
+    for (const char *feature : {"private", "group_rtc", "e2e", "presentation", "broadcast"}) {
+        lua_pushboolean(L, 0);
+        lua_setfield(L, -2, feature);
+    }
+    lua_setfield(L, -2, "media");
     lua_setfield(L, -2, "capabilities");
+#ifdef TDLUA_MEDIA_ENABLED
+    tdlua::media::registerModule(L);
+#endif
     luaL_setmetatable(L, "tdlua");
     if (created_metatable) lua_remove(L, base + 1);
     ops.initialize_logging();

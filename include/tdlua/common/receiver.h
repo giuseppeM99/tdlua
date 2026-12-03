@@ -142,7 +142,7 @@ template <class Value> class Mailbox {
         std::unique_lock<std::mutex> lock(mutex_);
         for (;;) {
             const Pop status = popLocked(item);
-            if (status != Pop::Timeout || (internal_work_ && internal_work_->load()) ||
+            if (status != Pop::Timeout || localWorkLocked() ||
                 std::chrono::steady_clock::now() >= deadline)
                 return status;
             changed_.wait_until(lock, deadline);
@@ -176,6 +176,12 @@ template <class Value> class Mailbox {
         std::lock_guard<std::mutex> lock(mutex_);
         internal_work_ = std::move(work);
     }
+    void bindMediaWork(std::shared_ptr<std::atomic<bool>> work)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        media_work_ = std::move(work);
+    }
+
     void signalInternalWork() noexcept
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -185,7 +191,7 @@ template <class Value> class Mailbox {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         return stats_.depth != 0 || failure_ != Failure::None || terminal_ ||
-            (internal_work_ && internal_work_->load());
+            localWorkLocked();
     }
     void publish(Envelope<Value> item)
     {
@@ -273,7 +279,11 @@ template <class Value> class Mailbox {
     MailboxStats stats_;
     Failure failure_ = Failure::None;
     bool terminal_ = false, orphan_ = false;
-    std::shared_ptr<std::atomic<bool>> internal_work_;
+    bool localWorkLocked() const noexcept
+    {
+        return (internal_work_ && internal_work_->load()) || (media_work_ && media_work_->load());
+    }
+    std::shared_ptr<std::atomic<bool>> internal_work_, media_work_;
 };
 
 struct RuntimeStats {
@@ -644,6 +654,16 @@ template <class Value> class Runtime {
         ++generation_;
         changed_.notify_all();
         return route;
+    }
+
+    std::shared_ptr<Box> ownerMailbox(int id, std::uint64_t owner)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = entries_.find(id);
+        if (it == entries_.end() || it->second.owner != owner ||
+            it->second.orphan || it->second.terminal || failure_ != Failure::None)
+            return {};
+        return it->second.box;
     }
 
     bool ownsInternal(int id, std::uint64_t owner,

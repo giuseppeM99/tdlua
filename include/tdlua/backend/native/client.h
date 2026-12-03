@@ -3,6 +3,9 @@
 
 #pragma once
 
+#ifdef TDLUA_MEDIA_ENABLED
+#include "tdlua/media/binding.h"
+#endif
 #include "tdlua/backend/native/dispatcher.h"
 #include "tdlua/common/readiness_view.h"
 #include "tdlua/common/transport.h"
@@ -57,6 +60,9 @@ public:
     bool setInternalStateObserver(
         std::shared_ptr<tdlua::internal::Route> route,
         tdlua::internal::OwnerObserver::Callback callback);
+#ifdef TDLUA_MEDIA_ENABLED
+    int pushMedia(lua_State *L);
+#endif
     void drainPump();
     using Transport = tdlua::Transport<td::td_api::object_ptr<td::td_api::Function>, NativeResponse>;
     Transport transport();
@@ -107,6 +113,9 @@ private:
     lua_State *lua_;
     std::uint64_t owner_ = 0;
     std::shared_ptr<tdlua::internal::OwnerObserver> internal_observer_;
+#ifdef TDLUA_MEDIA_ENABLED
+    std::shared_ptr<tdlua::media::LuaMedia> media_;
+#endif
     td::ClientManager::ClientId client_id_;
     std::deque<NativeResponse> updates_;
     bool ready_;

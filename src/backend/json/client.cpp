@@ -338,6 +338,41 @@ bool TDLua::setInternalStateObserver(
     return true;
 }
 
+#ifdef TDLUA_MEDIA_ENABLED
+int TDLua::pushMedia(lua_State *L)
+{
+    if (!media_) {
+        auto &runtime = JsonRuntime::instance();
+        auto box = runtime.engine().ownerMailbox(client_id, owner_);
+        if (!box) {
+            lua_pushnil(L);
+            lua_pushliteral(L, "media_client_closed");
+            return 2;
+        }
+        auto wake = std::make_shared<tdlua::media::OwnerWake>();
+        std::weak_ptr weak_box(box);
+        wake->ring = [weak_box, hub = runtime.hub(), id = client_id] {
+            if (auto mailbox = weak_box.lock()) mailbox->signalInternalWork();
+            hub->ringClient(id);
+        };
+        auto context = tdlua::media::createBinding(lua_, dispatcher_.core(), wake);
+        auto stop = tdlua::media::nativeStop(context);
+        tdlua::internal::Route::Options options;
+        options.on_close = [stop](tdlua::internal::LocalState) { stop(); };
+        auto route = runtime.engine().attachInternal(client_id, owner_, std::move(options));
+        if (!route) {
+            lua_pushnil(L);
+            lua_pushliteral(L, "media_route_unavailable");
+            return 2;
+        }
+        box->bindMediaWork(wake->ready);
+        tdlua::media::bindRoute(context, std::move(route));
+        media_ = std::move(context);
+    }
+    return tdlua::media::pushContext(L, media_);
+}
+#endif
+
 void TDLua::drainPump()
 {
     ++drain_depth_;
@@ -350,7 +385,13 @@ void TDLua::drainPump()
 #endif
         if (auto observer = internal_observer_)
             observer->dispatch();
+#ifdef TDLUA_MEDIA_ENABLED
+        tdlua::media::prepare(media_);
+#endif
         dispatcher_.drain();
+#ifdef TDLUA_MEDIA_ENABLED
+        tdlua::media::finish(media_);
+#endif
     } catch (...) {
         --drain_depth_;
         throw;
@@ -375,6 +416,9 @@ nlohmann::json TDLua::receiveBackend(const double timeout)
 
 void TDLua::closeInternal()
 {
+#ifdef TDLUA_MEDIA_ENABLED
+    tdlua::media::close(media_);
+#endif
     try {
         dispatcher_.detachTransport();
         // Finalizer cleanup cannot deliver buffered objects to Lua callers.

@@ -31,6 +31,7 @@ option(TDLUA_BUILD_BENCHMARK "Build the opt-in real-TDLib readiness benchmark" O
 option(TDLUA_BUILD_CABI_REAL_HOST "Build the opt-in real-TDLib C ABI host test" OFF)
 set(TDLUA_CQUEUES_PREFIX "" CACHE STRING
     "Install prefix containing cqueues for the cqueues readiness test")
+option(TDLUA_MEDIA "Build the optional local media runtime and pinned native adapters" OFF)
 option(TDLUA_BUNDLED_TDLIB "Build the TDLib copy in the td subdirectory" ON)
 set(TDLUA_TDLIB_CODEGEN_BUILD_DIR "" CACHE PATH
     "Existing bundled TDLua build containing TDLib native codec tools (required for native builds with TDLUA_BUNDLED_TDLIB=OFF)")
@@ -667,6 +668,11 @@ if(_tdlua_backend STREQUAL "native")
 endif()
 
 add_library (tdlua SHARED ${tdlua_srcs})
+if(TDLUA_MEDIA)
+    include(cmake/Media.cmake)
+    tdlua_add_media(tdlua)
+endif()
+
 
 target_include_directories(tdlua PRIVATE
     ${LUA_INCLUDE_DIRS}
@@ -2113,6 +2119,36 @@ if(TDLUA_BUILD_TESTS)
                 tdlua_p21_${_tdlua_p21_lua_probe})
         endforeach()
     endif()
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TDLUA_LUA_EXECUTABLE)
+        if(TDLUA_MEDIA)
+            set(_tdlua_media_test_profile enabled)
+        else()
+            set(_tdlua_media_test_profile disabled)
+        endif()
+        add_test(NAME tdlua_media_foundations COMMAND ${TDLUA_LUA_EXECUTABLE}
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/media_foundations.lua"
+            "$<TARGET_FILE_DIR:tdlua>" "${_tdlua_media_test_profile}")
+        set_tests_properties(tdlua_media_foundations PROPERTIES TIMEOUT 30)
+        tdlua_enable_sanitizer_test_runtime(tdlua_media_foundations)
+        if(TDLUA_MEDIA)
+            add_executable(tdlua_media_runtime_test tests/media_runtime_test.cpp
+                src/media/runtime.cpp src/media/file_io.cpp)
+            target_include_directories(tdlua_media_runtime_test PRIVATE include)
+            target_compile_features(tdlua_media_runtime_test PRIVATE cxx_std_20)
+            target_link_libraries(tdlua_media_runtime_test PRIVATE Threads::Threads)
+            tdlua_enable_sanitizers(tdlua_media_runtime_test)
+            add_test(NAME tdlua_media_runtime COMMAND tdlua_media_runtime_test)
+            set_tests_properties(tdlua_media_runtime PROPERTIES TIMEOUT 10)
+            find_package(Python3 QUIET COMPONENTS Interpreter)
+            if(Python3_Interpreter_FOUND)
+                add_test(NAME tdlua_media_fifo COMMAND ${Python3_EXECUTABLE}
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/media_fifo.py"
+                    "${TDLUA_LUA_EXECUTABLE}" "$<TARGET_FILE_DIR:tdlua>")
+                set_tests_properties(tdlua_media_fifo PROPERTIES TIMEOUT 30)
+                tdlua_enable_sanitizer_test_runtime(tdlua_media_fifo)
+            endif()
+        endif()
+    endif()
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TDLUA_LUA_EXECUTABLE
        AND NOT TDLUA_ENABLE_SANITIZERS)
         find_package(Python3 COMPONENTS Interpreter QUIET)
@@ -2137,7 +2173,7 @@ foreach(target tdlua tdlua_userdata_constructor_test tdlua_lua51_wait_fault_test
         tdlua_composition_native_fake_test
         tdlua_composition_routing_native_fake_test
         tdlua_sync_execute_owner_error_test
-        tdlua_readiness_deadline_test tdlua_backend_readiness_test
+        tdlua_readiness_deadline_test tdlua_backend_readiness_test tdlua_internal_route_backend_test
         tdlua_simple_bot_example_test tdlua_async_demo_test
         tdlua_native_codec_test tdlua_native_decoder_safety_test
         tdlua_handler_binding_atomicity_test
