@@ -269,7 +269,7 @@ struct LocalTrack {
     std::optional<std::pair<Format, unsigned>> seen_format;
     std::optional<RtcRemoteTrack> remote;
     std::uint64_t id = 0;
-    bool retired = false, announced = false;
+    bool retired = false, announced = false, screen_tx = false;
     std::uint64_t remove_registration = 0;
 };
 
@@ -306,6 +306,9 @@ struct BoundSession {
     ManagedStatePtr readiness;
     bool readiness_pinned = false;
     bool topology_overflow = false;
+    std::shared_ptr<Presentation> presentation;
+    ManagedStatePtr presentation_start, presentation_stop;
+    std::uint64_t seen_presentation = 0;
     ~BoundSession() { session->stop(); }
 };
 
@@ -351,6 +354,7 @@ public:
     void notifyRtc(const std::shared_ptr<BoundSession> &session);
     void syncTopology(const std::shared_ptr<BoundSession> &session);
     void settleReady(const std::shared_ptr<BoundSession> &session);
+    void settlePresentation(const std::shared_ptr<BoundSession> &session);
     void notifyEndpoints();
     void notifyTrack(const std::shared_ptr<BoundSession> &session, const std::shared_ptr<LocalTrack> &track);
     bool notice(const std::shared_ptr<BoundSession> &session, const OwnerRef &slot,
@@ -689,6 +693,20 @@ void LuaMedia::notifyEndpoints()
 }
 
 namespace {
+void pushPresentationState(lua_State *L, const PresentationStatus &status)
+{
+    lua_createtable(L, 0, 6);
+    text(L, "lifecycle", phaseName(status.phase));
+    text(L, "transport", connectionName(status.transport));
+    boolean(L, "signaling_confirmed", status.signaling_confirmed);
+    boolean(L, "engine_stopped", status.engine_stopped);
+    boolean(L, "uncertain", status.uncertain);
+    if (!status.error.empty()) {
+        errorValue(L, status.error);
+        lua_setfield(L, -2, "error");
+    }
+}
+
 void pushRtcState(lua_State *L, const BoundSession &session)
 {
     const auto status = session.rtc->status();
@@ -703,6 +721,10 @@ void pushRtcState(lua_State *L, const BoundSession &session)
     boolean(L, "engine_stopped", status.engine_stopped);
     boolean(L, "muted", status.muted);
     boolean(L, "topology_overflow", session.topology_overflow);
+    if (session.presentation) {
+        pushPresentationState(L, session.presentation->status());
+        lua_setfield(L, -2, "presentation");
+    }
     if (!status.error.empty()) {
         errorValue(L, status.error);
         lua_setfield(L, -2, "error");
@@ -716,11 +738,18 @@ void LuaMedia::syncTopology(const std::shared_ptr<BoundSession> &session)
     if (session->rtc->media->stopping()) return;
     const auto remote = session->rtc->remoteTracks();
     std::erase_if(session->tracks, [&](const auto &handle) {
-        if (!handle->remote) return false;
-        const auto observer = std::find_if(remote.begin(), remote.end(), [&](const auto &entry) {
-            return entry.track == handle->track;
-        });
-        if (observer != remote.end()) { handle->remote = *observer; return false; }
+        if (handle->screen_tx) {
+            if (session->presentation && handle->track == session->presentation->track) {
+                const auto phase = session->presentation->status().phase;
+                if (phase != Phase::Closing && phase != Phase::Closed && phase != Phase::Failed) return false;
+            }
+        } else {
+            if (!handle->remote) return false;
+            const auto observer = std::find_if(remote.begin(), remote.end(), [&](const auto &entry) {
+                return entry.track == handle->track;
+            });
+            if (observer != remote.end()) { handle->remote = *observer; return false; }
+        }
         handle->retired = true;
         session->retired_losses.add(trackLosses(*handle));
         handle->remove_registration = session->remove_registration;
@@ -757,12 +786,40 @@ void LuaMedia::settleReady(const std::shared_ptr<BoundSession> &session)
     session->readiness_pinned = false;
 }
 
+void LuaMedia::settlePresentation(const std::shared_ptr<BoundSession> &session)
+{
+    if (!session->presentation) return;
+    auto scheduler = core.lock();
+    if (!scheduler) return;
+    const auto state = session->presentation->status();
+    const auto complete = [&](ManagedStatePtr &request, bool success, const char *reason) {
+        if (!request) return;
+        if (success) lua_pushboolean(lua, 1);
+        else errorValue(lua, state.error.empty() ? reason : state.error);
+        scheduler->completeLocal(lua, request, -1);
+        lua_pop(lua, 1);
+        scheduler->releaseManagedState(request);
+        request.reset();
+    };
+    const bool terminal = state.phase == Phase::Closed || state.phase == Phase::Failed;
+    if (state.phase == Phase::Active) complete(session->presentation_start, true, "");
+    if (terminal || state.phase == Phase::Closing)
+        complete(session->presentation_start, false, "presentation stopped before readiness");
+    if (terminal && (state.engine_stopped || state.uncertain))
+        complete(session->presentation_stop, state.engine_stopped && !state.uncertain,
+                 "presentation cleanup not confirmed");
+}
+
 void LuaMedia::notifyRtc(const std::shared_ptr<BoundSession> &session)
 {
     const auto status = session->rtc->status();
-    if (session->state_handler.valid() && session->seen_status != status.serial &&
-        notice(session, session->state_handler, [&](lua_State *L) { pushRtcState(L, *session); }))
+    const auto presentation_serial = session->presentation ? session->presentation->status().serial : 0;
+    if (session->state_handler.valid() && (session->seen_status != status.serial ||
+        presentation_serial != session->seen_presentation) &&
+        notice(session, session->state_handler, [&](lua_State *L) { pushRtcState(L, *session); })) {
         session->seen_status = status.serial;
+        session->seen_presentation = presentation_serial;
+    }
 
     if (session->error_handler.valid() && !status.error.empty() && session->seen_error != status.error &&
         notice(session, session->error_handler, [&](lua_State *L) { errorValue(L, status.error); }))
@@ -820,6 +877,7 @@ void LuaMedia::prepare()
             if (session->rtc) {
                 syncTopology(session);
                 settleReady(session);
+                settlePresentation(session);
                 const auto state = session->rtc->status();
                 if (session->closed() && !session->closing.exchange(true)) {
                     for (auto &track : session->tracks) {
@@ -832,8 +890,10 @@ void LuaMedia::prepare()
                     session->tracks.clear();
                 }
                 notifyRtc(session);
+                const auto presentation_serial = session->presentation ? session->presentation->status().serial : 0;
                 if (session->drained() && session->retired_tracks.empty() &&
-                    (!session->state_handler.valid() || session->seen_status == state.serial) &&
+                    (!session->state_handler.valid() ||
+                     (session->seen_status == state.serial && session->seen_presentation == presentation_serial)) &&
                     (!session->error_handler.valid() || session->seen_error == state.error)) {
                     native->remove(session->session);
                     session->state_handler.reset();
@@ -910,6 +970,13 @@ void LuaMedia::shutdown() noexcept
     tasks.clear();
     for (const auto &session : sessions) {
         session->closing = true;
+        if (auto scheduler = core.lock()) {
+            for (const auto &request : {session->presentation_start, session->presentation_stop}) {
+                if (request) scheduler->releaseManagedState(request);
+            }
+        }
+        session->presentation_start.reset();
+        session->presentation_stop.reset();
         if (session->readiness_pinned)
             if (auto scheduler = core.lock()) {
                 scheduler->releaseManagedState(session->readiness);
@@ -1365,6 +1432,86 @@ int sessionReady(lua_State *L)
     return 1;
 }
 
+int sessionStartPresentation(lua_State *L)
+{
+    auto session = handle<BoundSession>(L, 1, SessionName);
+    auto owner = session->owner.lock();
+    auto scheduler = owner ? owner->core.lock() : nullptr;
+    require(session->rtc && !session->closed() && scheduler && session->rtc->status().kind == RtcKind::Group,
+            "media: presentation requires a group RTC session");
+    require(lua_istable(L, 2), "media: expected presentation options");
+    if (session->presentation) {
+        const auto previous = session->presentation->status();
+        require((previous.phase == Phase::Closed || previous.phase == Phase::Failed) &&
+            previous.engine_stopped && !previous.uncertain, "media: previous presentation is not drained");
+        owner->settlePresentation(session);
+        owner->syncTopology(session);
+    }
+    lua_getfield(L, 2, "source");
+    const auto &source = handle<EndpointView>(L, -1, EndpointName);
+    require(source->endpoint->options.format.kind == Kind::Video &&
+        source->endpoint->options.direction == Direction::Source, "media: presentation expects a video source");
+
+    const auto track = addEngineTrack(session, source->endpoint->options.format, Direction::Source);
+    auto local = session->tracks.back();
+    local->screen_tx = true;
+    try {
+        attachEndpoint(L, local, lua_gettop(L), Direction::Source);
+        auto presentation = std::make_shared<Presentation>(track);
+        auto request = scheduler->future(true);
+        scheduler->retainManagedState(request);
+        try {
+            require(owner->rtc->startPresentation(session->rtc, presentation), "media: presentation was not admitted");
+        } catch (...) {
+            scheduler->releaseManagedState(request);
+            throw;
+        }
+        session->presentation = std::move(presentation);
+        session->presentation_start = request;
+        session->seen_presentation = 0;
+        lua_pop(L, 1);
+        pushManagedHandle(L, request, "tdlua.future");
+        return 1;
+    } catch (...) {
+        session->session->retire(track);
+        session->tracks.pop_back();
+        throw;
+    }
+}
+
+int sessionStopPresentation(lua_State *L)
+{
+    auto session = handle<BoundSession>(L, 1, SessionName);
+    auto owner = session->owner.lock();
+    auto scheduler = owner ? owner->core.lock() : nullptr;
+    require(session->rtc && scheduler && session->presentation, "media: no presentation");
+    if (!session->presentation_stop) {
+        auto request = scheduler->future(true);
+        scheduler->retainManagedState(request);
+        try {
+            const auto state = session->presentation->status();
+            if (state.phase != Phase::Closed && state.phase != Phase::Failed)
+                require(owner->rtc->stopPresentation(session->rtc, session->presentation),
+                        "media: presentation stop was not admitted");
+        } catch (...) {
+            scheduler->releaseManagedState(request);
+            throw;
+        }
+        session->presentation_stop = request;
+        owner->settlePresentation(session);
+        pushManagedHandle(L, request, "tdlua.future");
+    } else pushManagedHandle(L, session->presentation_stop, "tdlua.future");
+    return 1;
+}
+
+int sessionPresentationState(lua_State *L)
+{
+    auto session = handle<BoundSession>(L, 1, SessionName);
+    if (session->presentation) pushPresentationState(L, session->presentation->status());
+    else lua_pushnil(L);
+    return 1;
+}
+
 int sessionTransport(lua_State *L)
 {
     const auto &s = handle<BoundSession>(L, 1, SessionName);
@@ -1392,12 +1539,14 @@ int sessionCapabilities(lua_State *L)
     boolean(L, "mixed_audio", s->rtc && s->rtc->status().kind == RtcKind::Group);
     boolean(L, "video_subscription", s->rtc && s->rtc->status().kind == RtcKind::Group);
     boolean(L, "video_tx", s->rtc && s->rtc->options.video);
+    boolean(L, "presentation", s->rtc && s->rtc->status().kind == RtcKind::Group);
     return 1;
 }
 
 const char *trackRole(const LocalTrack &t, const BoundSession &session)
 {
-    if (t.track->format.kind == Kind::Video) return "camera";
+    if (t.track->format.kind == Kind::Video)
+        return t.screen_tx || (t.remote && t.remote->screen) ? "presentation" : "camera";
     if (t.track->direction == Direction::Source) return "microphone";
     return session.rtc && session.rtc->status().kind == RtcKind::Group ? "mixed" : "peer";
 }
@@ -1843,6 +1992,9 @@ void registerModule(lua_State *L)
         {"drained", checkedCall<sessionDrained>}, {"tracks", checkedCall<sessionTracks>},
         {"id", checkedCall<sessionId>}, {"kind", checkedCall<sessionKind>},
         {"ready", checkedCall<sessionReady>}, {"transport", checkedCall<sessionTransport>},
+        {"start_presentation", checkedCall<sessionStartPresentation>},
+        {"stop_presentation", checkedCall<sessionStopPresentation>},
+        {"presentation_state", checkedCall<sessionPresentationState>},
         {"track", checkedCall<sessionTrack>}, {"capabilities", checkedCall<sessionCapabilities>},
         {"stats", checkedCall<sessionStats>}, {"set_muted", checkedCall<sessionMute>},
         {"on", checkedCall<sessionOn>}, {"off", checkedCall<sessionOff>},

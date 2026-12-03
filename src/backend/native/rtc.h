@@ -28,6 +28,28 @@ inline GroupSnapshot group(const api::groupCall &raw)
         raw.is_joined_, raw.need_rejoin_, sender(raw.message_sender_id_.get())};
 }
 
+inline std::vector<SourceGroup> videoGroups(const api::groupCallParticipantVideoInfo &video)
+{
+    std::vector<SourceGroup> result;
+    if (video.source_groups_.size() > 8) return {};
+    for (const auto &group : video.source_groups_) {
+        if (!group || group->semantics_.empty() || group->semantics_.size() > 16 ||
+            group->source_ids_.empty() || group->source_ids_.size() > 16) {
+            return {};
+        }
+        SourceGroup entry;
+        entry.semantics = group->semantics_;
+        for (auto source : group->source_ids_) {
+            if (!source) {
+                    return {};
+            }
+            entry.sources.push_back(std::uint32_t(source));
+        }
+        result.push_back(std::move(entry));
+    }
+    return result;
+}
+
 inline Participant participant(const api::groupCallParticipant &raw)
 {
     Participant out;
@@ -36,27 +58,16 @@ inline Participant participant(const api::groupCallParticipant &raw)
     out.self = raw.is_current_user_;
     out.muted = raw.is_muted_for_all_users_ || raw.is_muted_for_current_user_;
     out.audio = std::uint32_t(raw.audio_source_id_);
-    if (!raw.video_info_) return out;
-    const auto &video = *raw.video_info_;
-    out.camera_endpoint = bounded(video.endpoint_id_);
-    out.video_paused = video.is_paused_;
-    if (video.source_groups_.size() > 8) return out;
-    for (const auto &group : video.source_groups_) {
-        if (!group || group->semantics_.empty() || group->semantics_.size() > 16 ||
-            group->source_ids_.empty() || group->source_ids_.size() > 16) {
-            out.camera_groups.clear();
-            return out;
-        }
-        SourceGroup entry;
-        entry.semantics = group->semantics_;
-        for (auto source : group->source_ids_) {
-            if (!source) {
-                out.camera_groups.clear();
-                return out;
-            }
-            entry.sources.push_back(std::uint32_t(source));
-        }
-        out.camera_groups.push_back(std::move(entry));
+    if (const auto &video = raw.video_info_) {
+        out.camera_endpoint = bounded(video->endpoint_id_);
+        out.video_paused = video->is_paused_;
+        out.camera_groups = videoGroups(*video);
+    }
+    out.screen_audio = std::uint32_t(raw.screen_sharing_audio_source_id_);
+    if (const auto &screen = raw.screen_sharing_video_info_) {
+        out.screen_endpoint = bounded(screen->endpoint_id_);
+        out.screen_paused = screen->is_paused_;
+        out.screen_groups = videoGroups(*screen);
     }
     return out;
 }
@@ -144,6 +155,9 @@ inline api::object_ptr<api::Function> request(const RtcRequest &command)
             std::bit_cast<std::int32_t>(command.audio), command.payload, command.muted, command.video);
         return make_object<api::joinVideoChat>(command.call_id, std::move(as), std::move(params), command.invite_hash);
     }
+    case Op::StartPresentation: return make_object<api::startGroupCallScreenSharing>(
+        command.call_id, std::bit_cast<std::int32_t>(command.audio), command.payload);
+    case Op::StopPresentation: return make_object<api::endGroupCallScreenSharing>(command.call_id);
     case Op::Leave: return make_object<api::leaveGroupCall>(command.call_id);
     case Op::LoadParticipants: return make_object<api::loadGroupCallParticipants>(command.call_id, 100);
     }

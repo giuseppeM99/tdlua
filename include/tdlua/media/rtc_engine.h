@@ -26,6 +26,7 @@ struct VideoSubscription {
     Participant participant;
     Quality max_quality = Quality::Full;
     std::shared_ptr<Track> track;
+    bool screen = false;
 };
 
 class RtcEngine {
@@ -45,6 +46,7 @@ Protocol privateProtocol();
 std::unique_ptr<RtcEngine> startPrivate(const CallSnapshot &call, const RtcTracks &tracks,
                                        RtcCallbacks callbacks);
 std::unique_ptr<RtcEngine> prepareGroup(const RtcTracks &tracks, RtcCallbacks callbacks, bool muted);
+std::unique_ptr<RtcEngine> preparePresentation(const std::shared_ptr<Track> &track, RtcCallbacks callbacks);
 bool rtcFactorySmoke();
 
 } // namespace tdlua::media

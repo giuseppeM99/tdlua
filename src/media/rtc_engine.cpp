@@ -110,8 +110,8 @@ void registerPrivateFactories()
 
 class EngineMedia {
 public:
-    explicit EngineMedia(const RtcTracks &tracks)
-        : audio(std::make_shared<AudioDevice>(tracks.audio_tx, tracks.audio_rx)),
+    explicit EngineMedia(const RtcTracks &tracks, bool audio_enabled = true)
+        : audio(audio_enabled ? std::make_shared<AudioDevice>(tracks.audio_tx, tracks.audio_rx) : nullptr),
           video(tracks.video_tx ? videoSource(tracks.video_tx) : nullptr),
           rx(tracks.video_rx ? std::shared_ptr<VideoSink>(videoSink(tracks.video_rx)) : nullptr),
           video_fps(tracks.video_tx ? tracks.video_tx->format.fps : 0)
@@ -261,7 +261,7 @@ public:
         stopped->get_future().wait();
         engine_.reset();
         synchronize(tgcalls::StaticThreads::getThreads());
-        io_.audio->stop();
+        if (io_.audio) io_.audio->stop();
     }
 private:
     EngineMedia io_;
@@ -347,13 +347,14 @@ private:
 
 class GroupEngine final : public RtcEngine {
 public:
-    GroupEngine(const RtcTracks &tracks, RtcCallbacks callbacks, bool muted)
-        : io_(tracks), threads_(tgcalls::Threads::getThreads()), mapping_(std::make_shared<AudioMapping>())
+    GroupEngine(const RtcTracks &tracks, RtcCallbacks callbacks, bool muted, bool screen = false)
+        : io_(tracks, !screen), threads_(tgcalls::Threads::getThreads()), mapping_(std::make_shared<AudioMapping>())
     {
         tgcalls::GroupInstanceDescriptor desc{};
         desc.threads = threads_;
         desc.config.need_log = false;
-        desc.createAudioDeviceModule = io_.admCreator();
+        desc.disableIncomingChannels = screen;
+        if (!screen) desc.createAudioDeviceModule = io_.admCreator();
         desc.networkStateUpdated = [state = std::move(callbacks.connection)](auto status) {
             if (!state) return;
             if (status.connectionMode == tgcalls::GroupConnectionMode::GroupConnectionModeBroadcast)
@@ -364,7 +365,7 @@ public:
             return mapping->request(sources, std::move(completion));
         };
         if (io_.video) {
-            desc.videoContentType = tgcalls::VideoContentType::Generic;
+            desc.videoContentType = screen ? tgcalls::VideoContentType::Screencast : tgcalls::VideoContentType::Generic;
             desc.videoCodecPreferences = {tgcalls::VideoCodecName::VP8};
             desc.getVideoSource = [source = io_.video] {
                 return webrtc::scoped_refptr<VideoTrackSource>(&source->interface());
@@ -396,22 +397,23 @@ public:
         std::map<std::string, Output> retained;
         for (const auto &item : wanted) {
             const auto &p = item.participant;
-            auto current = attached_.find(p.camera_endpoint);
+            const auto mapping = videoMapping(p, item.screen);
+            auto current = attached_.find(mapping.endpoint);
             if (current != attached_.end() && current->second.track == item.track) {
-                retained.emplace(p.camera_endpoint, std::move(current->second));
+                retained.emplace(mapping.endpoint, std::move(current->second));
                 attached_.erase(current);
             } else {
                 auto enabled = std::make_shared<std::atomic<bool>>(true);
                 auto sink = std::shared_ptr<VideoSink>(videoSink(item.track, enabled));
-                engine_->addIncomingVideoOutput(p.camera_endpoint, sink);
-                retained.emplace(p.camera_endpoint, Output{item.track, std::move(sink), std::move(enabled)});
+                engine_->addIncomingVideoOutput(mapping.endpoint, sink);
+                retained.emplace(mapping.endpoint, Output{item.track, std::move(sink), std::move(enabled)});
             }
             tgcalls::VideoChannelDescription description;
-            description.audioSsrc = p.audio;
-            description.endpointId = p.camera_endpoint;
+            description.audioSsrc = mapping.audio;
+            description.endpointId = mapping.endpoint;
             description.userId = p.owner.kind == Sender::Kind::User ? p.owner.id : 0;
             description.maxQuality = static_cast<tgcalls::VideoChannelDescription::Quality>(item.max_quality);
-            for (const auto &group : p.camera_groups)
+            for (const auto &group : mapping.groups)
                 description.ssrcGroups.push_back({group.semantics, group.sources});
             channels.push_back(std::move(description));
         }
@@ -431,7 +433,7 @@ public:
         stopped->get_future().wait();
         engine_.reset();
         synchronize(threads_);
-        io_.audio->stop();
+        if (io_.audio) io_.audio->stop();
     }
 private:
     struct Output {
@@ -466,6 +468,13 @@ std::unique_ptr<RtcEngine> prepareGroup(const RtcTracks &tracks, RtcCallbacks ca
     return std::make_unique<GroupEngine>(tracks, std::move(callbacks), muted);
 }
 
+std::unique_ptr<RtcEngine> preparePresentation(const std::shared_ptr<Track> &track, RtcCallbacks callbacks)
+{
+    RtcTracks tracks;
+    tracks.video_tx = track;
+    return std::make_unique<GroupEngine>(tracks, std::move(callbacks), true, true);
+}
+
 #ifdef TDLUA_TESTING
 bool rtcFactorySmoke()
 {
@@ -474,11 +483,18 @@ bool rtcFactorySmoke()
                            std::make_shared<Track>(Format::video(64, 48, 30), Direction::Source),
                            std::make_shared<Track>(Format::video(64, 48, 30), Direction::Sink)};
     auto group = prepareGroup(tracks, {}, true);
-    std::promise<bool> payload;
-    group->joinPayload([&](std::uint32_t source, std::string offer) {
-        payload.set_value(source != 0 && !offer.empty());
-    });
-    const auto joined = payload.get_future().get();
+    auto screen = preparePresentation(tracks.video_tx, {});
+    const auto emit = [](RtcEngine &engine) {
+        std::promise<std::pair<std::uint32_t, std::string>> payload;
+        engine.joinPayload([&](std::uint32_t source, std::string offer) {
+            payload.set_value({source, std::move(offer)});
+        });
+        return payload.get_future().get();
+    };
+    const auto main_payload = emit(*group);
+    const auto screen_payload = emit(*screen);
+    screen->stop();
+    screen.reset();
     group->stop();
     group.reset();
 
@@ -492,7 +508,8 @@ bool rtcFactorySmoke()
     if (sample.protocol.versions.empty()) return false;
     auto engine = startPrivate(sample, tracks, {});
     engine->stop();
-    return joined;
+    return main_payload.first && screen_payload.first && main_payload.first != screen_payload.first &&
+           !main_payload.second.empty() && !screen_payload.second.empty();
 }
 #endif
 } // namespace tdlua::media

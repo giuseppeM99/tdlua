@@ -35,6 +35,33 @@ struct RtcStatus {
     std::uint64_t serial = 0;
 };
 
+struct PresentationStatus {
+    Phase phase = Phase::Pending;
+    Connection transport = Connection::Connecting;
+    bool signaling_confirmed = false, engine_stopped = true, uncertain = false;
+    std::string error;
+    std::uint64_t serial = 1;
+};
+
+class Presentation final {
+public:
+    explicit Presentation(std::shared_ptr<Track> video) : track(std::move(video)) {}
+    PresentationStatus status() const;
+    const std::shared_ptr<Track> track;
+
+private:
+    friend class RtcController;
+    mutable std::mutex mutex_;
+    PresentationStatus status_;
+    std::unique_ptr<RtcEngine> engine_;
+    std::shared_ptr<RtcEngine> stopping_engine_;
+    internal::Route::Resource deadline_;
+    std::uint32_t audio_ = 0;
+    bool stopping_ = false, starting_ = false, owned_ = false, ending_ = false;
+    bool seen_remotely_ = false;
+    std::atomic<bool> accepts_events_{true};
+};
+
 struct RtcRemoteTrack {
     Participant participant;
     std::shared_ptr<Track> track;
@@ -43,6 +70,7 @@ struct RtcRemoteTrack {
     bool subscription_pending = false;
     std::uint64_t applied_revision = 0;
     std::uint64_t observation_start = 0;
+    bool screen = false;
 };
 
 class RtcController;
@@ -77,6 +105,9 @@ private:
     std::deque<std::string> outgoing_signals_;
     std::size_t outgoing_signal_bytes_ = 0;
     bool signaling_in_flight_ = false;
+    std::uint32_t main_audio_ = 0;
+    std::optional<Participant> self_;
+    std::shared_ptr<Presentation> presentation_;
 };
 
 class RtcController final : public std::enable_shared_from_this<RtcController> {
@@ -89,6 +120,8 @@ public:
         std::function<std::unique_ptr<RtcEngine>(const CallSnapshot &, const RtcTracks &, RtcCallbacks)> private_call =
             startPrivate;
         std::function<std::unique_ptr<RtcEngine>(const RtcTracks &, RtcCallbacks, bool)> group = prepareGroup;
+        std::function<std::unique_ptr<RtcEngine>(const std::shared_ptr<Track> &, RtcCallbacks)> presentation =
+            preparePresentation;
     };
     RtcController(Send sender, std::function<void()> wake, Engines engines);
     void bind(const std::shared_ptr<internal::Route> &route) { route_ = route; }
@@ -97,10 +130,20 @@ public:
     bool setPrivateMute(const std::shared_ptr<Participation> &call, bool muted);
     bool subscription(const std::shared_ptr<Participation> &call, const std::shared_ptr<Track> &track,
                       std::optional<VideoSubscription::Quality> quality);
+    bool startPresentation(const std::shared_ptr<Participation> &call, const std::shared_ptr<Presentation> &screen);
+    bool stopPresentation(const std::shared_ptr<Participation> &call, const std::shared_ptr<Presentation> &screen);
     void observe(const internal::Update &update); // I1 route executor
     void shutdown(); // I1 route executor, after transport invalidation
 private:
     using Call = std::shared_ptr<Participation>;
+    using Screen = std::shared_ptr<Presentation>;
+    void beginPresentation(const Call &, const Screen &);
+    void joinPresentation(const Call &, const Screen &, std::uint32_t, std::string);
+    void finishPresentation(const Call &, const Screen &, std::string error = {}, bool remote_gone = false);
+    void stopPresentationEngine(const Call &, const Screen &);
+    void presentationDeadline(const Call &, const Screen &, const char *);
+    void clearPresentationDeadline(const Screen &);
+    void changePresentation(const Screen &, const std::function<void(PresentationStatus &)> &);
     using Finish = std::function<void(const Call &, internal::Outcome, const internal::Reply &)>;
     struct KnownCall {
         CallSnapshot state;

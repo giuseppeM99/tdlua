@@ -27,7 +27,7 @@ void eventually(Predicate predicate, const char *why)
 struct Observed {
     std::mutex mutex;
     std::vector<std::string> input;
-    std::atomic<unsigned> created{0}, stopped{0}, subscribed{0};
+    std::atomic<unsigned> created{0}, stopped{0}, subscribed{0}, subscription_calls{0};
     bool emit_payload = true;
     std::atomic<bool> defer_subscription{false};
     std::function<void()> pending_subscription;
@@ -35,15 +35,15 @@ struct Observed {
 
 class FakeRtc final : public RtcEngine {
 public:
-    FakeRtc(std::shared_ptr<Observed> records, RtcCallbacks callbacks)
-        : records_(std::move(records)), callbacks_(std::move(callbacks)) { ++records_->created; }
+    FakeRtc(std::shared_ptr<Observed> records, RtcCallbacks callbacks, std::uint32_t audio = 77)
+        : records_(std::move(records)), callbacks_(std::move(callbacks)), audio_(audio) { ++records_->created; }
     void signal(std::string data) override {
         std::lock_guard lock(records_->mutex);
         records_->input.push_back(std::move(data));
     }
     void setMuted(bool) override {}
     void joinPayload(std::function<void(std::uint32_t, std::string)> reply) override {
-        if (records_->emit_payload) reply(77, "local-offer");
+        if (records_->emit_payload) reply(audio_, "local-offer");
     }
     bool applyJoin(std::string reply) override {
         if (reply != "remote-answer") return false;
@@ -53,6 +53,7 @@ public:
     void participants(std::vector<Participant>) override {}
     void subscribe(std::vector<VideoSubscription> wanted, std::function<void()> completion) override {
         records_->subscribed = unsigned(wanted.size());
+        ++records_->subscription_calls;
         if (!completion) return;
         if (records_->defer_subscription) {
             std::lock_guard lock(records_->mutex);
@@ -63,6 +64,7 @@ public:
 private:
     std::shared_ptr<Observed> records_;
     RtcCallbacks callbacks_;
+    std::uint32_t audio_;
 };
 
 struct Fixture {
@@ -98,6 +100,9 @@ struct Fixture {
         };
         engines.group = [create](const RtcTracks &tracks, RtcCallbacks callbacks, bool) {
             return create(tracks, std::move(callbacks));
+        };
+        engines.presentation = [records = state->records](const std::shared_ptr<Track> &, RtcCallbacks callbacks) {
+            return std::make_unique<FakeRtc>(records, std::move(callbacks), 78);
         };
         controller = std::make_shared<RtcController>(
             [state](const auto &route, const auto &scope, const auto &request, auto limit, auto done) {
@@ -373,6 +378,84 @@ void groupRtc()
     eventually([&] { return group->drained(); }, "group leave, engine stopped and drained");
     expect(f.empty(), "no administrative end");
 }
+void groupPresentation()
+{
+    Fixture f;
+    auto group = f.open(Entry::Join, 9);
+    auto info = std::make_shared<RtcUpdate>();
+    info->group = {9, true, true, false, false, false, false, {}};
+    f.reply(f.take(Op::GetGroup), {in::ReplyKind::Group, 0, {}, info});
+    f.reply(f.take(Op::Join), {in::ReplyKind::Text, 0, "remote-answer"});
+    f.reply(f.take(Op::LoadParticipants), {in::ReplyKind::Ok});
+    eventually([&] { return group->status().was_ready; }, "main ready");
+    RtcUpdate update;
+    update.participant.owner.id = 12;
+    update.participant.present = update.participant.self = true;
+    update.participant.audio = 77;
+    f.update(in::UpdateKind::GroupParticipant, 9, update);
+    auto new_screen = [&] {
+        auto track = group->media->add(Format::video(640, 360, 30), Direction::Source);
+        auto p = std::make_shared<Presentation>(track);
+        expect(f.controller->startPresentation(group, p), "start presented to actor");
+        return p;
+    };
+
+    auto screen = new_screen();
+    auto start = f.take(Op::StartPresentation);
+    expect(start.request.audio == 78 && start.request.call_id == 9, "secondary distinct SSRC, same call");
+    f.reply(start, {in::ReplyKind::Text, 0, "remote-answer"});
+    eventually([&] { return screen->status().phase == Phase::Active; }, "screen connected");
+    expect(f.controller->stopPresentation(group, screen), "screen stop");
+    f.reply(f.take(Op::StopPresentation), {in::ReplyKind::Ok});
+    eventually([&] { return screen->status().phase == Phase::Closed && screen->status().engine_stopped; },
+               "screen stops independently");
+    expect(group->status().phase == Phase::Active && f.shared->records->stopped == 1, "main unchanged");
+
+    update.participant.self = false;
+    update.participant.audio = 50;
+    update.participant.camera_endpoint = "camera";
+    update.participant.camera_groups = {{"SIM",{51}}};
+    update.participant.screen_audio = 52;
+    update.participant.screen_endpoint = "screen";
+    update.participant.screen_groups = {{"SIM",{53}}};
+    f.update(in::UpdateKind::GroupParticipant, 9, update);
+    eventually([&] { return group->remoteTracks().size() == 2; }, "same owner gets separate video tracks");
+    auto tracks = group->remoteTracks();
+    expect(!tracks[0].screen && tracks[1].screen, "roles distinct");
+    expect(f.controller->subscription(group, tracks[0].track, VideoSubscription::Quality::Full), "camera subscribe");
+    expect(f.controller->subscription(group, tracks[1].track, VideoSubscription::Quality::Full), "screen subscribe");
+    eventually([&] { return f.shared->records->subscribed == 2; }, "independent subscriptions");
+    update.participant.screen_endpoint.clear();
+    update.participant.screen_groups.clear();
+    update.participant.screen_audio = 0;
+    f.update(in::UpdateKind::GroupParticipant, 9, update);
+    eventually([&] { return group->remoteTracks().size() == 1; }, "remote screen retired only");
+    expect(group->remoteTracks().front().track == tracks.front().track, "camera unchanged");
+    update.participant.screen_audio = 52;
+    update.participant.screen_endpoint = "camera";
+    update.participant.screen_groups = {{"SIM",{53}}};
+    f.update(in::UpdateKind::GroupParticipant, 9, update);
+    eventually([&] { return group->remoteTracks().empty(); }, "same owner endpoint collision rejected");
+    update.participant.screen_endpoint = "screen";
+    update.participant.screen_groups = {{"SIM",{51}}};
+    const auto previous_rebuild = f.shared->records->subscription_calls.load();
+    f.update(in::UpdateKind::GroupParticipant, 9, update);
+    eventually([&] { return f.shared->records->subscription_calls > previous_rebuild; }, "SSRC check completed");
+    expect(group->remoteTracks().empty(), "same owner SSRC collision rejected");
+    update.participant.screen_groups = {{"SIM",{53}}};
+    f.update(in::UpdateKind::GroupParticipant, 9, update);
+    eventually([&] { return group->remoteTracks().size() == 2; }, "distinct mapping recovered");
+    expect(group->remoteTracks().front().track != tracks.front().track, "retired camera never revived");
+
+    auto replacement = new_screen();
+    const auto delayed = f.take(Op::StartPresentation);
+    expect(f.controller->close(group), "main closes while start is pending");
+    f.reply(delayed, {in::ReplyKind::Text, 0, "remote-answer"});
+    f.reply(f.take(Op::StopPresentation), {in::ReplyKind::Ok});
+    f.reply(f.take(Op::Leave), {in::ReplyKind::Ok});
+    eventually([&] { return group->drained() && replacement->status().engine_stopped; }, "late start rolled back before leave");
+}
+
 } // namespace
 
 bool rtcControlledSmoke()
@@ -383,6 +466,7 @@ bool rtcControlledSmoke()
     timedCreate();
     timedGroupPreparation();
     groupRtc();
+    groupPresentation();
     return true;
 }
 } // namespace tdlua::media

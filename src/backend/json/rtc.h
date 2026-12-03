@@ -84,6 +84,33 @@ inline GroupSnapshot group(const Json &raw)
         flag(raw, "need_rejoin"), sender(field(raw, "message_sender_id"))};
 }
 
+inline std::vector<SourceGroup> videoGroups(const Json &video)
+{
+    std::vector<SourceGroup> result;
+    const auto &groups = field(video, "source_groups");
+    if (!groups.is_array() || groups.size() > 8) return {};
+    for (const auto &group : groups) {
+        SourceGroup entry;
+        entry.semantics = text(group, "semantics", 16);
+        const auto &ids = field(group, "source_ids");
+        if (entry.semantics.empty() || !ids.is_array() || ids.empty() || ids.size() > 16) {
+            return {};
+        }
+        for (const auto &id : ids) {
+            if (!id.is_number_integer()) {
+                return {};
+            }
+            const auto value = id.get<std::int64_t>();
+            if (!value || value < INT32_MIN || value > INT32_MAX) {
+                return {};
+            }
+            entry.sources.push_back(std::uint32_t(value));
+        }
+        result.push_back(std::move(entry));
+    }
+    return result;
+}
+
 inline Participant participant(const Json &raw)
 {
     Participant out;
@@ -96,30 +123,12 @@ inline Participant participant(const Json &raw)
     const auto &video = field(raw, "video_info");
     out.camera_endpoint = text(video, "endpoint_id");
     out.video_paused = flag(video, "is_paused");
-    const auto &groups = field(video, "source_groups");
-    if (!groups.is_array() || groups.size() > 8) return out;
-    for (const auto &group : groups) {
-        SourceGroup entry;
-        entry.semantics = text(group, "semantics", 16);
-        const auto &ids = field(group, "source_ids");
-        if (entry.semantics.empty() || !ids.is_array() || ids.empty() || ids.size() > 16) {
-            out.camera_groups.clear();
-            return out;
-        }
-        for (const auto &id : ids) {
-            if (!id.is_number_integer()) {
-                out.camera_groups.clear();
-                return out;
-            }
-            const auto value = id.get<std::int64_t>();
-            if (!value || value < INT32_MIN || value > INT32_MAX) {
-                out.camera_groups.clear();
-                return out;
-            }
-            entry.sources.push_back(std::uint32_t(value));
-        }
-        out.camera_groups.push_back(std::move(entry));
-    }
+    out.camera_groups = videoGroups(video);
+    const auto &screen = field(raw, "screen_sharing_video_info");
+    out.screen_audio = std::uint32_t(number(raw, "screen_sharing_audio_source_id"));
+    out.screen_endpoint = text(screen, "endpoint_id");
+    out.screen_paused = flag(screen, "is_paused");
+    out.screen_groups = videoGroups(screen);
     return out;
 }
 
@@ -201,6 +210,9 @@ inline Json request(const RtcRequest &command)
                 {"is_muted", command.muted}, {"is_my_video_enabled", command.video}}},
             {"invite_hash", command.invite_hash}};
     }
+    case Op::StartPresentation: return {{"@type", "startGroupCallScreenSharing"}, {"group_call_id", id},
+        {"audio_source_id", std::bit_cast<std::int32_t>(command.audio)}, {"payload", command.payload}};
+    case Op::StopPresentation: return {{"@type", "endGroupCallScreenSharing"}, {"group_call_id", id}};
     case Op::Leave: return {{"@type", "leaveGroupCall"}, {"group_call_id", id}};
     case Op::LoadParticipants: return {{"@type", "loadGroupCallParticipants"}, {"group_call_id", id}, {"limit", 100}};
     }

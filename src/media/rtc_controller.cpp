@@ -30,7 +30,12 @@ bool Participation::drained() const
 {
     const auto state = status();
     auto route = route_.lock();
-    return (state.phase == Phase::Closed || state.phase == Phase::Failed) &&
+    bool screen_stopped;
+    {
+        std::lock_guard lock(mutex_);
+        screen_stopped = !presentation_ || presentation_->status().engine_stopped;
+    }
+    return screen_stopped && (state.phase == Phase::Closed || state.phase == Phase::Failed) &&
            state.engine_stopped && (!route || !route->hasPending(scope_)) && media->drained();
 }
 
@@ -258,6 +263,7 @@ void RtcController::join(const Call &call, std::uint32_t audio, std::string payl
     request.sender = call->options.sender;
     request.invite_hash = call->options.invite_hash;
     request.audio = audio;
+    call->main_audio_ = audio;
     request.payload = std::move(payload);
     request.muted = call->options.muted;
     request.video = call->options.video;
@@ -474,6 +480,14 @@ void RtcController::observe(const in::Update &update)
         if (call->closing_) return;
         const auto &participant = data.participant;
         if (!participant.owner.id) return;
+        if (participant.self) {
+            call->self_ = participant;
+            if (const auto &screen = call->presentation_; screen && screen->owned_) {
+                if (participant.screen_audio == screen->audio_) screen->seen_remotely_ = true;
+                else if (screen->seen_remotely_ && !participant.screen_audio && participant.screen_endpoint.empty())
+                    finishPresentation(call, screen, {}, true);
+            }
+        }
         if (participant.self && call->engine_ && call->owns_remote_) {
             call->engine_->setMuted(participant.muted);
             change(call, [&](auto &s) { s.muted = participant.muted; });
@@ -497,35 +511,41 @@ void RtcController::rebuildGroup(const Call &call)
     std::vector<Participant> present;
     for (const auto &[id, p] : call->participants_) {
         present.push_back(p);
-        if (p.audio) ++used_sources[p.audio];
-        if (!p.camera_endpoint.empty()) ++used_endpoints[p.camera_endpoint];
-        std::set<std::uint32_t> participant_sources;
-        for (const auto &source_group : p.camera_groups)
-            for (auto source : source_group.sources) participant_sources.insert(source);
-        for (auto source : participant_sources) ++used_sources[source];
+        for (const bool screen : {false, true}) {
+            const auto v = videoMapping(p, screen);
+            if (v.audio) ++used_sources[v.audio];
+            if (!v.endpoint.empty()) ++used_endpoints[v.endpoint];
+            std::set<std::uint32_t> sources;
+            for (const auto &group : v.groups)
+                sources.insert(group.sources.begin(), group.sources.end());
+            for (auto source : sources) ++used_sources[source];
+        }
     }
     std::vector<RtcRemoteTrack> next;
     auto old = call->remoteTracks();
     try {
-        for (const auto &p : present) {
-            if (!p.audio || used_sources[p.audio] != 1 || p.video_paused || p.camera_endpoint.empty() ||
-                used_endpoints[p.camera_endpoint] != 1 || p.camera_groups.empty()) continue;
-            const auto valid = std::all_of(p.camera_groups.begin(), p.camera_groups.end(), [&](const auto &group) {
+        for (const auto &p : present) for (const bool screen : {false, true}) {
+            const auto v = videoMapping(p, screen);
+            if (!v.audio || used_sources[v.audio] != 1 || v.paused || v.endpoint.empty() ||
+                used_endpoints[v.endpoint] != 1 || v.groups.empty()) continue;
+            const auto valid = std::all_of(v.groups.begin(), v.groups.end(), [&](const auto &group) {
                 return std::all_of(group.sources.begin(), group.sources.end(), [&](auto s) {
                     return s && used_sources[s] == 1;
                 });
             });
             if (!valid) continue;
-            auto current = std::find_if(old.begin(), old.end(), [&](const auto &candidate) {
-                const auto &before = candidate.participant;
-                return before.owner == p.owner && before.audio == p.audio && before.camera_endpoint == p.camera_endpoint &&
-                       before.camera_groups == p.camera_groups;
+            auto current = std::find_if(old.begin(), old.end(), [&](const auto &entry) {
+                if (entry.screen != screen || entry.participant.owner != p.owner) return false;
+                const auto before = videoMapping(entry.participant, screen);
+                return before.audio == v.audio && before.endpoint == v.endpoint && before.groups == v.groups;
             });
             if (current != old.end()) {
                 next.push_back(std::move(*current));
                 old.erase(current);
             } else {
-                next.push_back({p, call->media->add(Format::video(640, 360, 30), Direction::Sink)});
+                RtcRemoteTrack track{p, call->media->add(Format::video(640, 360, 30), Direction::Sink)};
+                track.screen = screen;
+                next.push_back(std::move(track));
             }
         }
         for (auto &retired : old) call->media->retire(retired.track);
@@ -567,7 +587,7 @@ void RtcController::applySubscriptions(const Call &call)
         std::lock_guard lock(call->mutex_);
         for (auto &track : call->remote_tracks_) {
             track.subscription_pending = true;
-            if (track.desired) wanted.push_back({track.participant, *track.desired, track.track});
+            if (track.desired) wanted.push_back({track.participant, *track.desired, track.track, track.screen});
         }
     }
     call->engine_->subscribe(std::move(wanted), [owner = weak_from_this(), target = std::weak_ptr(call), revision] {
@@ -590,6 +610,256 @@ void RtcController::applySubscriptions(const Call &call)
         })) if (auto route = controller->route_.lock()) route->close(in::LocalState::Overflow);
     });
     wake_();
+}
+
+PresentationStatus Presentation::status() const
+{
+    std::lock_guard lock(mutex_);
+    return status_;
+}
+
+void RtcController::changePresentation(const Screen &screen,
+                                       const std::function<void(PresentationStatus &)> &write)
+{
+    {
+        std::lock_guard lock(screen->mutex_);
+        write(screen->status_);
+        ++screen->status_.serial;
+    }
+    wake_();
+}
+
+bool RtcController::startPresentation(const Call &call, const Screen &screen)
+{
+    return post(call, [self = shared_from_this(), call, screen] { self->beginPresentation(call, screen); });
+}
+
+bool RtcController::stopPresentation(const Call &call, const Screen &screen)
+{
+    return post(call, [self = shared_from_this(), call, screen] {
+        if (call->presentation_ == screen) self->finishPresentation(call, screen);
+    });
+}
+
+void RtcController::clearPresentationDeadline(const Screen &screen)
+{
+    if (!screen->deadline_) return;
+    if (auto route = route_.lock()) route->revoke(screen->deadline_);
+    screen->deadline_.reset();
+}
+
+void RtcController::presentationDeadline(const Call &call, const Screen &screen, const char *reason)
+{
+    clearPresentationDeadline(screen);
+    if (auto route = route_.lock()) {
+        screen->deadline_ = route->resource();
+        if (route->postAt(screen->deadline_, Clock::now() + engines_.control_timeout,
+                          [this, weak_call = std::weak_ptr(call), weak_screen = std::weak_ptr(screen), reason] {
+            auto target = weak_call.lock();
+            auto active = weak_screen.lock();
+            if (target && active && target->presentation_ == active)
+                finishPresentation(target, active, reason);
+        })) return;
+    }
+    finishPresentation(call, screen, "presentation deadline unavailable");
+}
+
+void RtcController::beginPresentation(const Call &call, const Screen &screen)
+{
+    const auto parent = call->status();
+    const auto &self = call->self_;
+    if (call->closing_ || parent.kind != RtcKind::Group || parent.phase != Phase::Active ||
+        parent.transport != Connection::Connected || !call->owns_remote_ ||
+        !self || !self->present || !call->main_audio_ || self->audio != call->main_audio_ ||
+        self->screen_audio || !self->screen_endpoint.empty()) {
+        finishPresentation(call, screen, "presentation requires a connected group with a verified unused screen source");
+        return;
+    }
+    if (call->presentation_) {
+        const auto previous = call->presentation_->status();
+        if ((previous.phase != Phase::Closed && previous.phase != Phase::Failed) ||
+            !previous.engine_stopped || previous.uncertain ||
+            call->presentation_->starting_ || call->presentation_->ending_) {
+            finishPresentation(call, screen, "previous presentation is not drained");
+            return;
+        }
+    }
+    {
+        std::lock_guard lock(call->mutex_);
+        call->presentation_ = screen;
+    }
+    changePresentation(screen, [](auto &s) { s.phase = Phase::Starting; s.engine_stopped = false; });
+    const auto weak_call = std::weak_ptr(call);
+    const auto weak_screen = std::weak_ptr(screen);
+    auto enqueue = [weak_owner = weak_from_this(), weak_call, weak_screen](auto callback) {
+        auto owner = weak_owner.lock();
+        auto target = weak_call.lock();
+        auto active = weak_screen.lock();
+        if (!owner || !target || !active || !active->accepts_events_) return;
+        if (!owner->post(target, [owner, target, active, callback = std::move(callback)]() mutable {
+            if (target->presentation_ == active && !active->stopping_) callback(*owner, target, active);
+        })) {
+            if (active->accepts_events_)
+                if (auto route = owner->route_.lock()) route->close(in::LocalState::Overflow);
+        }
+    };
+    try {
+        screen->engine_ = engines_.presentation(screen->track, {[enqueue](Connection connection) {
+            enqueue([connection](auto &owner, const auto &target, const auto &active) {
+                if (connection == Connection::Failed) {
+                    owner.finishPresentation(target, active, "presentation transport failed");
+                    return;
+                }
+                owner.changePresentation(active, [connection](auto &s) {
+                    s.transport = connection;
+                    if (connection == Connection::Connected && s.signaling_confirmed) s.phase = Phase::Active;
+                });
+                if (connection == Connection::Connected && active->status().signaling_confirmed)
+                    owner.clearPresentationDeadline(active);
+            });
+        }, {}});
+        screen->engine_->joinPayload([enqueue](std::uint32_t audio, std::string payload) {
+            enqueue([audio, payload = std::move(payload)](auto &owner, const auto &target, const auto &active) mutable {
+                owner.joinPresentation(target, active, audio, std::move(payload));
+            });
+        });
+        presentationDeadline(call, screen, "presentation payload deadline");
+    } catch (...) {
+        finishPresentation(call, screen, "presentation engine startup failed");
+    }
+}
+
+void RtcController::joinPresentation(const Call &call, const Screen &screen, std::uint32_t audio,
+                                     std::string payload)
+{
+    const auto &self = call->self_;
+    if (screen->starting_ || screen->owned_) return;
+    if (!audio || audio == call->main_audio_ || payload.empty() || payload.size() > max_join_payload ||
+        !self || !self->present || self->audio != call->main_audio_ ||
+        self->screen_audio || !self->screen_endpoint.empty()) {
+        finishPresentation(call, screen, "presentation payload or parent identity changed");
+        return;
+    }
+    screen->audio_ = audio;
+    RtcRequest request{Op::StartPresentation};
+    request.call_id = call->status().id;
+    request.audio = audio;
+    request.payload = std::move(payload);
+    screen->starting_ = true;
+    if (!send(call, request, max_join_payload, [this, screen](const Call &target, auto outcome, const auto &reply) {
+        screen->starting_ = false;
+        clearPresentationDeadline(screen);
+        if (outcome != in::Outcome::Completed || reply.kind != in::ReplyKind::Text) {
+            if (outcome == in::Outcome::Ambiguous || reply.kind == in::ReplyKind::Oversize)
+                changePresentation(screen, [](auto &s) { s.uncertain = true; });
+            finishPresentation(target, screen, reply.kind == in::ReplyKind::Error
+                ? reply.text : "TDLib presentation start not confirmed");
+            return;
+        }
+        screen->owned_ = true;
+        changePresentation(screen, [](auto &s) { s.signaling_confirmed = true; s.uncertain = false; });
+        if (screen->stopping_ || target->closing_) {
+            finishPresentation(target, screen, {}, target->known_terminal_);
+            return;
+        }
+        try {
+            if (!screen->engine_->applyJoin(reply.text)) {
+                finishPresentation(target, screen, "presentation response cannot activate RTC");
+                return;
+            }
+        } catch (...) {
+            finishPresentation(target, screen, "presentation response cannot activate RTC");
+            return;
+        }
+        if (screen->status().transport == Connection::Connected)
+            changePresentation(screen, [](auto &s) { s.phase = Phase::Active; });
+        else presentationDeadline(target, screen, "presentation connection deadline");
+    })) {
+        screen->starting_ = false;
+        finishPresentation(call, screen, "presentation request was not admitted");
+        return;
+    }
+    presentationDeadline(call, screen, "presentation start deadline");
+}
+
+void RtcController::stopPresentationEngine(const Call &call, const Screen &screen)
+{
+    screen->accepts_events_ = false;
+    call->media->retire(screen->track);
+    if (!screen->engine_) {
+        changePresentation(screen, [](auto &s) { s.engine_stopped = true; });
+        return;
+    }
+    screen->stopping_engine_ = std::shared_ptr<RtcEngine>(std::move(screen->engine_));
+    try {
+        std::thread([screen, wake = wake_] {
+            try {
+                screen->stopping_engine_->stop();
+                screen->stopping_engine_.reset();
+                std::lock_guard lock(screen->mutex_);
+                screen->status_.engine_stopped = true;
+                ++screen->status_.serial;
+            } catch (...) {
+                std::lock_guard lock(screen->mutex_);
+                screen->status_.error = "presentation engine teardown failed";
+                screen->status_.uncertain = true;
+                ++screen->status_.serial;
+            }
+            wake();
+        }).detach();
+    } catch (...) {
+        changePresentation(screen, [](auto &s) { s.error = "presentation teardown worker unavailable"; });
+    }
+}
+
+void RtcController::finishPresentation(const Call &call, const Screen &screen,
+                                       std::string error, bool remote_gone)
+{
+    if (!screen->stopping_) {
+        screen->stopping_ = true;
+        changePresentation(screen, [](auto &s) { s.phase = Phase::Closing; });
+        stopPresentationEngine(call, screen);
+    }
+    if (!error.empty()) changePresentation(screen, [&](auto &s) {
+        s.error = std::move(error);
+        if ((screen->starting_ || screen->ending_) && !remote_gone) s.uncertain = true;
+    });
+    if (remote_gone) {
+        screen->owned_ = false;
+        changePresentation(screen, [](auto &s) { s.uncertain = false; });
+    } else if (screen->owned_ && !screen->starting_ && !screen->ending_) {
+        screen->owned_ = false;
+        const auto &self = call->self_;
+        const bool same = self && self->present && self->audio == call->main_audio_ &&
+            (self->screen_audio == screen->audio_ ||
+             (!self->screen_audio && self->screen_endpoint.empty() && !screen->seen_remotely_));
+        if (same) {
+            RtcRequest request{Op::StopPresentation};
+            request.call_id = call->status().id;
+            screen->ending_ = true;
+            if (send(call, request, 1024, [this, screen](const Call &target, auto outcome, const auto &reply) {
+                screen->ending_ = false;
+                const bool ok = outcome == in::Outcome::Completed && reply.kind == in::ReplyKind::Ok;
+                changePresentation(screen, [ok](auto &s) { s.uncertain = !ok; });
+                finishPresentation(target, screen, ok ? "" : "TDLib presentation stop not confirmed");
+            })) {
+                presentationDeadline(call, screen, "presentation stop deadline");
+                return;
+            }
+            screen->ending_ = false;
+        }
+        changePresentation(screen, [](auto &s) {
+            s.uncertain = true;
+            s.error = "presentation stop could not confirm ownership or submit cleanup";
+        });
+    }
+    if (!remote_gone && (screen->starting_ || screen->ending_) && !screen->status().uncertain) return;
+    clearPresentationDeadline(screen);
+    changePresentation(screen, [](auto &s) {
+        if (s.uncertain && s.error.empty()) s.error = "presentation outcome uncertain";
+        s.phase = s.error.empty() ? Phase::Closed : Phase::Failed;
+    });
+    if (call->closing_ && call->presentation_ == screen) sendClose(call);
 }
 
 void RtcController::stopEngine(const Call &call)
@@ -644,6 +914,14 @@ void RtcController::closeOnRoute(const Call &call, std::string error, bool remot
 void RtcController::sendClose(const Call &call)
 {
     if (call->settled_ || call->sent_close_) return;
+    if (const auto &screen = call->presentation_) {
+        if (!screen->stopping_) {
+            finishPresentation(call, screen, {}, call->known_terminal_);
+            return;
+        }
+        if ((screen->starting_ || screen->ending_) && !screen->status().uncertain && !call->known_terminal_)
+            return;
+    }
     const auto state = call->status();
     const auto finish = [this](const Call &target, RemoteEnd remote) {
         target->settled_ = true;
@@ -701,6 +979,21 @@ void RtcController::shutdown()
 {
     for (auto &call : calls_) {
         if (call->settled_) continue;
+        if (auto &screen = call->presentation_; screen && !screen->stopping_) {
+            screen->stopping_ = true;
+            stopPresentationEngine(call, screen);
+            changePresentation(screen, [](auto &s) {
+                s.phase = Phase::Failed;
+                s.uncertain = true;
+                s.error = "presentation transport invalidated";
+            });
+        } else if (screen && (screen->starting_ || screen->ending_)) {
+            changePresentation(screen, [](auto &s) {
+                s.phase = Phase::Failed;
+                s.uncertain = true;
+                s.error = "presentation transport invalidated";
+            });
+        }
         if (!call->closing_) stopEngine(call);
         call->closing_ = call->settled_ = true;
         change(call, [](auto &s) {

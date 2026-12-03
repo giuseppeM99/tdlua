@@ -5,9 +5,10 @@ t.setLogLevel(0)
 local c = t()
 local expect = assert(arg[2])
 local supported = t.capabilities.media
-for _, feature in ipairs{"e2e", "presentation", "broadcast"} do
+for _, feature in ipairs{"e2e", "broadcast"} do
     assert(supported[feature] == false)
 end
+assert(supported.presentation == (expect == "enabled"))
 assert(supported.private == (expect == "enabled") and supported.group_rtc == (expect == "enabled"))
 if expect == "disabled" then
     assert(not supported.available and not t.media)

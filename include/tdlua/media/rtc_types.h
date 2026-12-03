@@ -59,7 +59,24 @@ struct Participant {
     std::string camera_endpoint;
     std::vector<SourceGroup> camera_groups;
     bool muted = false;
+    std::uint32_t screen_audio = 0;
+    std::string screen_endpoint;
+    std::vector<SourceGroup> screen_groups;
+    bool screen_paused = false;
 };
+
+struct VideoMapping {
+    std::uint32_t audio;
+    const std::string &endpoint;
+    const std::vector<SourceGroup> &groups;
+    bool paused;
+};
+
+inline VideoMapping videoMapping(const Participant &p, bool screen)
+{
+    if (screen) return {p.screen_audio, p.screen_endpoint, p.screen_groups, p.screen_paused};
+    return {p.audio, p.camera_endpoint, p.camera_groups, p.video_paused};
+}
 
 struct RtcUpdate {
     CallSnapshot call;
@@ -70,7 +87,7 @@ struct RtcUpdate {
 
 // Engine parameters are marshalled only at the two TDLib transport edges.
 struct RtcRequest {
-    enum class Op { Create, Accept, Signal, Discard, GetGroup, Join, Leave, LoadParticipants };
+    enum class Op { Create, Accept, Signal, Discard, GetGroup, Join, Leave, LoadParticipants, StartPresentation, StopPresentation };
     Op op;
     int call_id = 0;
     std::int64_t user = 0;
