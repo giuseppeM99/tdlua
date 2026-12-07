@@ -10,6 +10,11 @@ model=$(realpath "$4"); ffmpeg=$(realpath "$5"); out=$(realpath -m "$6")
 [[ $(git -C "$owt" rev-parse HEAD) == a9d098a8f126dff818889d56f4241d7d2aaac9c1 ]]
 [[ $(git -C "$tgcalls" rev-parse HEAD) == f0bffbb7ba91a4b95136f9bd9354d3eae9226b7a ]]
 [[ $(git -C "$rnnoise" rev-parse HEAD) == 904a876dce1f9ab8860c0a5000ed151f9f6eef58 ]]
+for source in "$owt" "$tgcalls" "$rnnoise"; do
+    [[ -z $(git -C "$source" status --porcelain --untracked-files=no) ]] || {
+        echo "Tracked dependency sources have local changes: $source" >&2; exit 1;
+    }
+done
 echo "4ac81c5c0884ec4bd5907026aaae16209b7b76cd9d7f71af582094a2f98f4b43  $model" | sha256sum -c
 echo "1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433  $ffmpeg" | sha256sum -c
 root=$(mktemp -d)

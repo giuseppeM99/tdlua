@@ -10,7 +10,7 @@ root=$(mktemp -d)
 trap 'rm -rf -- "$root"' EXIT
 build=$(realpath "$1")
 out=$(realpath -m "$4")
-cmake --install "$build" --prefix "$root"
+cmake --install "$build" --prefix "$root" --strip
 mapfile -t modules < <(find "$root" -name tdlua.so -type f)
 if (( ${#modules[@]} != 1 )); then
     echo "Expected exactly one installed module" >&2
