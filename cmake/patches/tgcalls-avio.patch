@@ -1,11 +1,19 @@
 --- a/tgcalls/group/AVIOContextImpl.cpp
 +++ b/tgcalls/group/AVIOContextImpl.cpp
-@@ -52,2 +52,4 @@
+@@ -49,11 +49,14 @@
+ 
+ AVIOContextImpl::AVIOContextImpl(std::vector<uint8_t> &&fileData) :
+ _fileData(std::move(fileData)) {
 -    _buffer.resize(4 * 1024);
 -    _context = avio_alloc_context(_buffer.data(), (int)_buffer.size(), 0, this, &AVIOContextImplRead, NULL, &AVIOContextImplSeek);
 +    auto *buffer = static_cast<unsigned char *>(av_malloc(4 * 1024));
 +    if (!buffer) throw std::bad_alloc();
 +    _context = avio_alloc_context(buffer, 4 * 1024, 0, this, &AVIOContextImplRead, NULL, &AVIOContextImplSeek);
 +    if (!_context) { av_free(buffer); throw std::bad_alloc(); }
-@@ -56,0 +59 @@
+ }
+ 
+ AVIOContextImpl::~AVIOContextImpl() {
 +    av_freep(&_context->buffer);
+     avio_context_free(&_context);
+ }
+ 

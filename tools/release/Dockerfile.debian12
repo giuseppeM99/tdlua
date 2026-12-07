@@ -4,10 +4,19 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     build-essential cmake ninja-build git pkg-config curl ca-certificates gperf patch \
     python3 nasm autoconf automake libtool xz-utils \
     libssl-dev zlib1g-dev liblua5.2-dev liblua5.3-dev lua5.2 lua5.3 \
-    libopus-dev libvpx-dev=1.12.0-1+deb12u5 libopenh264-dev libsrtp2-dev libjpeg-dev \
+    libopus-dev libopenh264-dev libsrtp2-dev libjpeg-dev \
     libglib2.0-dev libpipewire-0.3-dev libgbm-dev libdrm-dev libgl-dev libegl-dev \
     libx11-dev libxcomposite-dev libxdamage-dev libxext-dev libxfixes-dev \
     libxrandr-dev libxrender-dev libxtst-dev \
     && rm -rf /var/lib/apt/lists/*
+
+# Keep both the runtime and development package available after Debian's
+# moving mirrors stop serving this version. Verify the snapshot bytes.
+RUN set -eu; base=https://snapshot.debian.org/archive/debian/20261123T000000Z/pool/main/libv/libvpx; \
+    curl -fsSL "$base/libvpx7_1.12.0-1%2Bdeb12u5_amd64.deb" -o /tmp/libvpx7.deb; \
+    curl -fsSL "$base/libvpx-dev_1.12.0-1%2Bdeb12u5_amd64.deb" -o /tmp/libvpx-dev.deb; \
+    echo '7d8fada67fc9e11a08304499fe5beb7f809194d284202b9c9f1a0b8e54b90db4  /tmp/libvpx7.deb' | sha256sum -c -; \
+    echo '81c2dee7f5264ca17819a33e9668ff7fcaee8209079951db9d028aa6580a5166  /tmp/libvpx-dev.deb' | sha256sum -c -; \
+    dpkg -i /tmp/libvpx7.deb /tmp/libvpx-dev.deb; rm /tmp/libvpx7.deb /tmp/libvpx-dev.deb
 
 WORKDIR /work

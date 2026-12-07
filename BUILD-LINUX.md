@@ -76,6 +76,11 @@ relinking materials alongside each media artifact. The source snapshots are
 for review and redistribution; the revision checks in the build recipes use
 the corresponding Git checkouts.
 
+The Debian 12 build image retrieves the pinned libvpx binary packages from
+snapshot.debian.org and verifies their SHA-256 digests. Statically linked
+dependencies, including libvpx, receive updates only after rebuilding and
+redistributing the module and its matching source and relinking materials.
+
 Use native 5.3 for the corresponding native variant. Use core instead of
 media to omit tg_owt and FFmpeg. For development keep tests enabled in a
 separate build. For non-Linux targets use the existing core build workflow.

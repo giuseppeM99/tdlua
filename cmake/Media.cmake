@@ -61,7 +61,7 @@ function(tdlua_add_tgcalls)
     set(avio_patch "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/patches/tgcalls-avio.patch")
     set(avio_copy "${CMAKE_CURRENT_BINARY_DIR}/AVIOContextImpl-compatible.cpp")
     find_program(TDLUA_PATCH_EXECUTABLE patch REQUIRED)
-    execute_process(COMMAND "${TDLUA_PATCH_EXECUTABLE}" --batch --forward
+    execute_process(COMMAND "${TDLUA_PATCH_EXECUTABLE}" --batch --forward --fuzz=0
         -o "${avio_copy}" "${avio_source}" -i "${avio_patch}"
         RESULT_VARIABLE avio_patch_result OUTPUT_VARIABLE avio_patch_output ERROR_VARIABLE avio_patch_error)
     if(NOT avio_patch_result EQUAL 0)

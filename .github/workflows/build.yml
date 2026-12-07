@@ -25,6 +25,20 @@ env:
   CMAKE_BUILD_PARALLEL_LEVEL: 2
 
 jobs:
+  media-boundary-sanitizers:
+    name: media-boundary-sanitizers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build and test TDLua boundaries with ASan and UBSan
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+        run: |
+          cmake -S tests/media_boundary -B "$RUNNER_TEMP/media-boundary" -DCMAKE_BUILD_TYPE=Debug
+          cmake --build "$RUNNER_TEMP/media-boundary" --parallel 2
+          ctest --test-dir "$RUNNER_TEMP/media-boundary" --output-on-failure
+
   tdlib:
     name: Build pinned TDLib and static package
     runs-on: ubuntu-24.04
