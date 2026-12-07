@@ -675,8 +675,19 @@ void broadcastSession()
     f.reply(f.take(Op::GetGroup), {in::ReplyKind::Group, 0, {}, info});
     const auto join = f.take(Op::Join);
     expect(join.request.muted && !join.request.video, "RTMP join requests only Broadcast RX");
+    auto entered = std::make_shared<std::promise<void>>();
+    auto release = std::make_shared<std::promise<void>>();
+    auto gate = release->get_future().share();
+    expect(f.route->post(f.route->resource(), [entered, gate] { entered->set_value(); gate.wait(); }),
+           "mode transition blocker admitted");
+    expect(entered->get_future().wait_for(2s) == std::future_status::ready, "mode transition blocker started");
     f.reply(join, {in::ReplyKind::Text, 0, "unified-answer"});
+    f.member(42, "", true, true);
+    expect(f.controller->testReservations(session).second == 1, "pre-transition participant reserved");
+    release->set_value();
     eventually([&] { return session->status().transport == Connection::Connected; }, "Broadcast engine connected");
+    eventually([&] { return f.controller->testReservations(session).second == 0; },
+               "unified transition releases discarded participant reservation");
     expect(session->status().effective == GroupMode::Unified && !session->status().was_ready,
            "engine connectivity does not establish Broadcast readiness");
     expect(session->remoteTracks().size() == 1 && session->remoteTracks().front().participant.owner.id == 0,
