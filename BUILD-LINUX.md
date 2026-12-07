@@ -67,9 +67,11 @@ Ninja, Autotools, pkg-config, Python, NASM, and development packages for
 OpenSSL, zlib, Lua, opus, VPX, OpenH264, SRTP, JPEG, GLib, PipeWire, GBM,
 DRM, GL/EGL and the X11 extensions used by tg_owt.
 
-`tools/release/package-media-sources.sh` exports the pinned tg_owt checkout
+The media release statically links the Debian 12 `libvpx-dev` archive from
+version `1.12.0-1+deb12u5`. Supply its corresponding Debian source package to
+`package-media-sources.sh`. It exports the pinned tg_owt checkout
 and its recursive submodules, tgcalls and RNNoise, plus the verified RNNoise
-model and FFmpeg archives. Keep this corresponding-source bundle and the
+model, FFmpeg and libvpx source archives. Keep this corresponding-source bundle and the
 relinking materials alongside each media artifact. The source snapshots are
 for review and redistribution; the revision checks in the build recipes use
 the corresponding Git checkouts.
@@ -83,3 +85,6 @@ libraries listed by the ELF audit. Match the deployment host's ABI and symbol
 version floors. Installing this profile does not make an arbitrary older
 Linux distribution ABI-compatible. Redistribution requires the corresponding
 sources, notices and a means of rebuilding and relinking the package.
+The Debian media build also requires the system NSS/NSPR runtime libraries
+(`libnss3`, `libnssutil3`, `libnspr4`, `libplc4` and `libplds4`); consult the
+artifact's audit for the complete dependency list.

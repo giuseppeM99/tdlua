@@ -10,6 +10,10 @@ function(tdlua_add_static_ffmpeg)
     # those entries without editing the installed package or its ABI.
     get_target_property(owt_libraries tg_owt::tg_owt INTERFACE_LINK_LIBRARIES)
     list(FILTER owt_libraries EXCLUDE REGEX "(^|/)lib(avformat|avcodec|avutil|swresample|swscale)\\.")
+    # Debian 12 and newer distributions can expose different libvpx SONAMEs.
+    # The release SDK must supply a PIC static archive for the common module.
+    find_library(TDLUA_VPX_STATIC_LIBRARY NAMES libvpx.a REQUIRED)
+    list(TRANSFORM owt_libraries REPLACE "(^|.*/)libvpx\\.so(\\.[0-9.]+)?$" "${TDLUA_VPX_STATIC_LIBRARY}")
     set_property(TARGET tg_owt::tg_owt PROPERTY INTERFACE_LINK_LIBRARIES "${owt_libraries}")
 
     add_library(tdlua_ffmpeg INTERFACE)
@@ -23,6 +27,7 @@ function(tdlua_add_static_ffmpeg)
         target_link_options(tdlua_ffmpeg INTERFACE "LINKER:--exclude-libs,lib${component}.a")
     endforeach()
     target_link_libraries(tdlua_ffmpeg INTERFACE Threads::Threads m)
+    target_link_options(tdlua_ffmpeg INTERFACE "LINKER:--exclude-libs,libvpx.a")
 
     foreach(license IN ITEMS LGPLv2.1 GPLv2 LGPLv3 GPLv3)
         install(FILES "${TDLUA_FFMPEG_ROOT}/share/licenses/ffmpeg/COPYING.${license}"

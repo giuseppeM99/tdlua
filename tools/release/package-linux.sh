@@ -26,6 +26,9 @@ install -m644 "$2" "$root/share/doc/tdlua/RELEASE-NOTES.md"
 install -m644 "$3" "$root/share/doc/tdlua/INVENTORY.md"
 install -m644 "$script_dir/../../MEDIA.md" "$script_dir/../../BUILD-LINUX.md" "$root/share/doc/tdlua/"
 if grep -Fxq "TDLUA_MEDIA:BOOL=ON" "$cmake_cache"; then
+    vpx=$(sed -n 's/^TDLUA_VPX_STATIC_LIBRARY:FILEPATH=//p' "$cmake_cache")
+    [[ -n $vpx ]] || { echo "Missing static libvpx build input" >&2; exit 1; }
+    echo "eba7ba7a8ca3d51ca85e6170f06a6cf25ed8bde79b8937c4959b642057cedb84  $vpx" | sha256sum -c
     install -m644 "$script_dir/../../NOTICE-MEDIA.md" "$root/share/doc/tdlua/"
 fi
 (
