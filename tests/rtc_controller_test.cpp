@@ -366,6 +366,10 @@ void groupRtc()
     f.member(22, "camera");
     eventually([&] { return group->remoteTracks().size() == 1; }, "camera added while media worker active");
     auto original = group->remoteTracks().front().track;
+    RtcUpdate idle;
+    idle.participant.owner.id = 23;
+    idle.participant.present = true;
+    f.update(in::UpdateKind::GroupParticipant, 9, std::move(idle));
     // Thousands of observed audio-only participants must not terminate the
     // session or invalidate a video track already in use.
     for (int base = 1000; base < 2000; base += 10) {
@@ -379,7 +383,7 @@ void groupRtc()
     expect(group->remoteTracks().size() == 1 && group->remoteTracks().front().track == original,
            "existing video track survives participant saturation");
     f.member(88, "priority-camera");
-    eventually([&] { return group->remoteTracks().size() == 2; }, "new camera evicts an audio-only mapping");
+    eventually([&] { return group->remoteTracks().size() == 2; }, "new camera evicts an idle mapping");
     f.member(88, "priority-camera", false);
     eventually([&] { return group->remoteTracks().size() == 1; }, "departed camera retires independently");
     expect(f.controller->subscription(group, original, VideoSubscription::Quality::Full), "ADD");

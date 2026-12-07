@@ -795,12 +795,13 @@ void RtcController::observe(const in::Update &update)
         else if (call->participants_.size() < 128 || call->participants_.contains(key))
             call->participants_[key] = participant;
         else {
-            // Preserve tracked video mappings and make room for a new video
-            // source by evicting an audio-only mapping when possible.
+            // Preserve mappings with active audio or video sources. Only an
+            // idle mapping can be displaced by a newly announced video.
             const bool has_video = !participant.camera_endpoint.empty() || !participant.screen_endpoint.empty();
             auto evict = has_video ? std::find_if(call->participants_.begin(), call->participants_.end(),
                 [](const auto &entry) {
-                    return entry.second.camera_endpoint.empty() && entry.second.screen_endpoint.empty();
+                    return !entry.second.audio && !entry.second.screen_audio &&
+                           entry.second.camera_endpoint.empty() && entry.second.screen_endpoint.empty();
                 }) : call->participants_.end();
             change(call, [](auto &status) { ++status.topology_dropped; });
             if (evict == call->participants_.end()) return;
