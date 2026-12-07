@@ -15,6 +15,8 @@ revision=$(git -C "$source_dir" rev-parse HEAD)
 export PKG_CONFIG_PATH="$ffmpeg/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 cmake -S "$source_dir" -B "$build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_DISABLE_FIND_PACKAGE_absl=ON -DTG_OWT_BUILD_AUDIO_BACKENDS=OFF \
+    "-DCMAKE_C_FLAGS_RELEASE=-O2 -DNDEBUG -ffile-prefix-map=$source_dir=tg_owt -ffile-prefix-map=$build_dir=tg_owt-build -ffile-prefix-map=$ffmpeg=ffmpeg-sdk" \
+    "-DCMAKE_CXX_FLAGS_RELEASE=-O2 -DNDEBUG -ffile-prefix-map=$source_dir=tg_owt -ffile-prefix-map=$build_dir=tg_owt-build -ffile-prefix-map=$ffmpeg=ffmpeg-sdk" \
     -DTG_OWT_DLOPEN_PIPEWIRE=ON "-DCMAKE_INSTALL_PREFIX=$install_dir"
 cmake --build "$build_dir" -j"${TDLUA_BUILD_JOBS:-2}"
 cmake --install "$build_dir"
