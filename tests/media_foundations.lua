@@ -218,6 +218,9 @@ do
     local producer=source.audio{callback=function() return string.rep("a",960) end}
     local tx=s:tracks()[1]
     assert(tx and tx:info().direction=="tx" and tx:set_source(producer))
+    local info=tx:info()
+    assert(info.sample_rate==48000 and info.channels==1 and tx:source(), "track info and attachment getter")
+    assert(tx.format==nil, "track info has one canonical accessor")
     assert(s:_start())
     untilReady(function() return producer:stats().queued>=2 end, "engine-facing prefill")
     assert(producer:stats().consumed==0, "engine time must control consumption")

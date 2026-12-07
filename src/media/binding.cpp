@@ -2171,7 +2171,7 @@ void registerModule(lua_State *L)
         {"onState", checkedCall<onState>}, {"onTrackAdded", checkedCall<onTrackAdded>},
         {"onError", checkedCall<onSessionError>}, {"onStats", checkedCall<onSessionStats>},
         {"onTrackRemoved", checkedCall<onTrackRemoved>}, {nullptr, nullptr}};
-    const luaL_Reg track[] = {{"info", checkedCall<trackFormat>}, {"format", checkedCall<trackFormat>},
+    const luaL_Reg track[] = {{"info", checkedCall<trackFormat>},
         {"id", checkedCall<trackId>}, {"state", checkedCall<trackState>}, {"stats", checkedCall<trackStats>},
         {"source", checkedCall<sourceAttachment>}, {"sink", checkedCall<sinkAttachment>},
         {"subscribe", checkedCall<trackSubscribe>}, {"unsubscribe", checkedCall<trackUnsubscribe>},

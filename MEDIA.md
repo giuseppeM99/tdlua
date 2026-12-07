@@ -87,10 +87,9 @@ perform reconciliation when remote cleanup is uncertain.
 and `client:poll(callback, timeout)` accept a finite non-negative timeout in
 seconds. The behavior of an untimed poll matches the earlier core API.
 
-Use `track:info()` for track identity, role, direction and format. The existing
-`track:format()` name returns the same snapshot. `track:set_source()` and
-`track:set_sink()` are the canonical attachment setters. The `source()` and
-`sink()` forms provide the existing attachment access behavior. Use
+Use `track:info()` for track identity, role, direction and format.
+`track:set_source()` and `track:set_sink()` are the attachment setters;
+`track:source()` and `track:sink()` retrieve the current attachments. Use
 `object:on(event, callback)` and `object:off(event)` for event registration.
 The named event methods share the same slots. `tdlua.media.monotonic_us()`
 returns a local monotonic clock reading in microseconds for measuring elapsed
