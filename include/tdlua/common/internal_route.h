@@ -37,6 +37,8 @@ struct Update {
     std::chrono::steady_clock::time_point queued;
     std::chrono::steady_clock::time_point dispatched;
     std::shared_ptr<const media::RtcUpdate> rtc;
+    // Releases receiver-side accounting when this update is consumed or discarded.
+    std::shared_ptr<void> admission;
 };
 
 struct GetOption { std::string name; };
@@ -187,7 +189,7 @@ public:
         unsigned interests = 0;
         Observer observe;
         // Called before queue admission. A false result leaves public delivery untouched.
-        std::function<bool(const Update &)> accepts_update;
+        std::function<bool(Update &)> accepts_update;
         // Optionally contain a rejected update to its resource. Returning
         // true means that the failure has been scheduled for that resource.
         std::function<bool(const Update &)> reject_update;
@@ -633,6 +635,9 @@ private:
             }
             work.continuation = {};
             work.command = {};
+            // Admission cleanup may lock a controller; never run it under
+            // the route mutex, including when an update was invalidated.
+            work.update.admission.reset();
             lock.lock();
             if (!work.is_update) {
                 // Transport and a scheduled continuation share one charge.

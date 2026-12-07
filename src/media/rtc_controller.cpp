@@ -9,6 +9,21 @@ namespace tdlua::media {
 namespace in = internal;
 using Op = RtcRequest::Op;
 
+namespace {
+struct UpdateAdmission {
+    std::function<void()> release;
+    std::weak_ptr<Participation> target;
+    bool armed = false;
+    ~UpdateAdmission() { if (armed) release(); }
+};
+
+bool replaceableParticipant(const Participant &participant)
+{
+    return (!participant.audio || participant.muted) && !participant.screen_audio &&
+        participant.camera_endpoint.empty() && participant.screen_endpoint.empty();
+}
+}
+
 Participation::Participation(RtcOptions config, RtcTracks tracks, std::shared_ptr<Session> session,
                              std::shared_ptr<in::Route> route, in::Route::Resource scope)
     : media(std::move(session)), options(std::move(config)), tracks_(std::move(tracks)),
@@ -57,6 +72,16 @@ bool Participation::drained() const
 RtcController::RtcController(Send sender, std::function<void()> wake, Engines engines)
     : sender_(std::move(sender)), wake_(std::move(wake)), engines_(std::move(engines)) {}
 
+#ifdef TDLUA_TESTING
+std::pair<std::size_t, std::size_t> RtcController::testReservations(const Call &call)
+{
+    std::lock_guard lock(filter_mutex_);
+    std::size_t pending = 0;
+    for (const auto &entry : call->reservations_) pending += entry.second.pending;
+    return {call->reservations_.size(), pending};
+}
+#endif
+
 void RtcController::change(const Call &call, const std::function<void(RtcStatus &)> &write)
 {
     {
@@ -96,7 +121,7 @@ bool RtcController::open(const Call &call)
     return admitted;
 }
 
-bool RtcController::acceptsUpdate(const in::Update &update)
+bool RtcController::acceptsUpdate(in::Update &update)
 {
     if (update.kind != in::UpdateKind::GroupParticipant) return true;
     Call dropped;
@@ -121,8 +146,7 @@ bool RtcController::acceptsUpdate(const in::Update &update)
                 // A departure for an identity with no active or pending
                 // mapping cannot retire a native resource.
                 if (!participant.present) { accept = false; break; }
-                const bool video = !participant.camera_endpoint.empty() || !participant.screen_endpoint.empty();
-                const auto limit = video ? 320u : 128u;
+                const auto limit = replaceableParticipant(participant) ? 128u : 320u;
                 if (call->reservations_.size() >= limit) {
                     std::lock_guard status_lock(call->mutex_);
                     ++call->status_.topology_dropped;
@@ -133,7 +157,21 @@ bool RtcController::acceptsUpdate(const in::Update &update)
                 }
                 reservation = call->reservations_.emplace(key, Participation::ParticipantReservation{}).first;
             }
+            auto admission = std::make_shared<UpdateAdmission>();
+            admission->target = call;
+            admission->release = [controller = weak_from_this(), participation = std::weak_ptr(call), key] {
+                const auto self = controller.lock();
+                const auto owner = participation.lock();
+                if (!self || !owner) return;
+                std::lock_guard lock(self->filter_mutex_);
+                const auto found = owner->reservations_.find(key);
+                if (found == owner->reservations_.end()) return;
+                if (found->second.pending) --found->second.pending;
+                if (!found->second.pending && !found->second.active) owner->reservations_.erase(found);
+            };
             ++reservation->second.pending;
+            admission->armed = true;
+            update.admission = std::move(admission);
             break;
         }
     } catch (...) {
@@ -778,6 +816,8 @@ void RtcController::observe(const in::Update &update)
     auto call = find(RtcKind::Group, id);
     if (!call) call = find(RtcKind::Conference, id);
     if (!call) return;
+    if (update.kind == in::UpdateKind::GroupParticipant && update.admission &&
+        std::static_pointer_cast<UpdateAdmission>(update.admission)->target.lock() != call) return;
     if (const auto context = call->crypto(); context && update.received != Clock::time_point{} &&
         update.dispatched >= update.received) {
         context->recordDispatch(std::chrono::duration_cast<std::chrono::microseconds>(
@@ -827,14 +867,12 @@ void RtcController::observe(const in::Update &update)
         else if (call->participants_.size() < 128 || call->participants_.contains(key))
             call->participants_[key] = participant;
         else {
-            // Preserve mappings with active audio or video sources. Only an
-            // idle mapping can be displaced by a newly announced video.
-            const bool has_video = !participant.camera_endpoint.empty() || !participant.screen_endpoint.empty();
-            auto evict = has_video ? std::find_if(call->participants_.begin(), call->participants_.end(),
-                [](const auto &entry) {
-                    return !entry.second.audio && !entry.second.screen_audio &&
-                           entry.second.camera_endpoint.empty() && entry.second.screen_endpoint.empty();
-                }) : call->participants_.end();
+            // A muted listener can retain an audio SSRC. It is replaceable
+            // only while it has no active camera or presentation source.
+            auto evict = !replaceableParticipant(participant) ?
+                std::find_if(call->participants_.begin(), call->participants_.end(),
+                    [](const auto &entry) { return replaceableParticipant(entry.second); }) :
+                call->participants_.end();
             saturated = true;
             if (evict == call->participants_.end()) rejected = true;
             else {
@@ -854,7 +892,6 @@ void RtcController::observe(const in::Update &update)
             }
             auto reservation = call->reservations_.find(key);
             if (reservation != call->reservations_.end()) {
-                if (!participant.self && reservation->second.pending) --reservation->second.pending;
                 reservation->second.active = call->participants_.contains(key);
                 if (!reservation->second.active && !reservation->second.pending)
                     call->reservations_.erase(reservation);
@@ -959,7 +996,7 @@ void RtcController::applySubscriptions(const Call &call)
         auto controller = owner.lock();
         auto session = target.lock();
         if (!controller || !session || !session->accepts_engine_events_) return;
-        if (!controller->post(session, [controller, session, revision] {
+        auto acknowledge = [controller, session, revision] {
             if (session->closing_ || session->subscription_revision_ != revision) return;
             {
                 std::lock_guard lock(session->mutex_);
@@ -972,7 +1009,12 @@ void RtcController::applySubscriptions(const Call &call)
                 }
             }
             controller->wake_();
-        })) if (auto route = controller->route_.lock()) route->close(in::LocalState::Overflow);
+        };
+        if (!controller->post(session, acknowledge)) {
+            auto route = controller->route_.lock();
+            if (route && !route->postAt(session->scope_, Clock::now(), std::move(acknowledge)))
+                route->close(in::LocalState::Overflow);
+        }
     });
     wake_();
 }

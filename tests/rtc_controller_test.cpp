@@ -28,6 +28,7 @@ void eventually(Predicate predicate, const char *why)
 struct Observed {
     std::mutex mutex;
     std::vector<std::string> input;
+    std::vector<Participant> participant_mapping;
     std::atomic<unsigned> created{0}, stopped{0}, subscribed{0}, subscription_calls{0};
     bool emit_payload = true;
     std::atomic<bool> defer_subscription{false};
@@ -60,7 +61,10 @@ public:
         callbacks_.connection(Connection::Connected);
         return true;
     }
-    void participants(std::vector<Participant>) override {}
+    void participants(std::vector<Participant> participants) override {
+        std::lock_guard lock(records_->mutex);
+        records_->participant_mapping = std::move(participants);
+    }
     void subscribe(std::vector<VideoSubscription> wanted, std::function<void()> completion) override {
         records_->subscribed = unsigned(wanted.size());
         ++records_->subscription_calls;
@@ -133,7 +137,7 @@ struct Fixture {
             }, [] {}, std::move(engines));
         in::Route::Options options;
         if (signal_count > 1) options.update_capacity = 192;
-        options.accepts_update = [owner = controller](const auto &update) { return owner->acceptsUpdate(update); };
+        options.accepts_update = [owner = controller](auto &update) { return owner->acceptsUpdate(update); };
         options.reject_update = [owner = controller](const auto &update) { return owner->rejectUpdate(update); };
         options.invalidate_media = [owner = controller](const auto &update) { owner->observeCrypto(update); };
         options.lanes[static_cast<std::size_t>(in::Lane::Crypto)] = {12, 2 * 1024 * 1024};
@@ -199,11 +203,12 @@ struct Fixture {
         event.signal = std::move(data);
         update(in::UpdateKind::CallSignal, id, std::move(event));
     }
-    void member(int owner, std::string endpoint, bool present = true)
+    void member(int owner, std::string endpoint, bool present = true, bool muted = false)
     {
         RtcUpdate update;
         update.participant = {{Sender::Kind::User, owner}, std::uint32_t(100 + owner),
             present, false, false, std::move(endpoint), {{"SIM", {std::uint32_t(200 + owner)}}}};
+        update.participant.muted = muted;
         this->update(in::UpdateKind::GroupParticipant, 9, std::move(update));
     }
 };
@@ -332,6 +337,40 @@ void timedGroupPreparation()
            "missing offer never issues join or leave");
 }
 
+void pendingReservationDuringOpeningAndClose()
+{
+    Fixture f;
+    auto entered = std::make_shared<std::promise<void>>();
+    auto release = std::make_shared<std::promise<void>>();
+    auto gate = release->get_future().share();
+    expect(f.route->post(f.route->resource(), [entered, gate] { entered->set_value(); gate.wait(); }),
+           "opening blocker admitted");
+    expect(entered->get_future().wait_for(2s) == std::future_status::ready, "opening blocker started");
+    auto group = f.open(Entry::Join, 9);
+    in::Update update;
+    update.kind = in::UpdateKind::GroupParticipant;
+    update.local_id = 9;
+    auto data = std::make_shared<RtcUpdate>();
+    data->participant.owner.id = 42;
+    data->participant.audio = 142;
+    data->participant.muted = true;
+    data->participant.present = true;
+    update.rtc = data;
+    expect(f.controller->acceptsUpdate(update), "opening update reserved");
+    expect(f.controller->testReservations(group) == std::make_pair(std::size_t(1), std::size_t(1)),
+           "opening update counted once");
+    f.controller->observe(update); // begin is still queued; no participation is in calls_.
+    update.admission.reset();
+    expect(f.controller->testReservations(group) == std::make_pair(std::size_t(0), std::size_t(0)),
+           "discard before begin releases reservation");
+    f.route->publish(update);
+    expect(f.controller->testReservations(group).second == 1, "queued update reserves credit");
+    f.route->close(in::LocalState::TransportTerminal, true);
+    release->set_value();
+    eventually([&] { return f.controller->testReservations(group).second == 0; },
+               "route close releases discarded update credit");
+}
+
 void groupRtc()
 {
     Fixture f;
@@ -369,11 +408,13 @@ void groupRtc()
     RtcUpdate idle;
     idle.participant.owner.id = 23;
     idle.participant.present = true;
+    idle.participant.audio = 123;
+    idle.participant.muted = true;
     f.update(in::UpdateKind::GroupParticipant, 9, std::move(idle));
     // Thousands of observed audio-only participants must not terminate the
     // session or invalidate a video track already in use.
     for (int base = 1000; base < 2000; base += 10) {
-        for (int id = base; id < base + 10; ++id) f.member(id, "");
+        for (int id = base; id < base + 10; ++id) f.member(id, "", true, true);
         auto barrier = std::make_shared<std::promise<void>>();
         expect(f.route->post(f.route->resource(), [barrier] { barrier->set_value(); }), "topology barrier admitted");
         expect(barrier->get_future().wait_for(2s) == std::future_status::ready, "topology barrier completed");
@@ -384,6 +425,16 @@ void groupRtc()
            "existing video track survives participant saturation");
     f.member(88, "priority-camera");
     eventually([&] { return group->remoteTracks().size() == 2; }, "new camera evicts an idle mapping");
+    f.member(1999, ""); // An excluded muted listener unmutes with the same nonzero SSRC.
+    eventually([&] {
+        std::lock_guard lock(f.shared->records->mutex);
+        const auto &mapping = f.shared->records->participant_mapping;
+        return std::any_of(mapping.begin(), mapping.end(), [](const auto &p) {
+            return p.owner.id == 1999 && p.audio == 2099 && !p.muted;
+        });
+    }, "unmuted excluded participant reaches the engine with its SSRC");
+    expect(group->remoteTracks().size() == 2 && group->remoteTracks().front().track == original,
+           "camera tracks survive audio admission");
     f.member(88, "priority-camera", false);
     eventually([&] { return group->remoteTracks().size() == 1; }, "departed camera retires independently");
     expect(f.controller->subscription(group, original, VideoSubscription::Quality::Full), "ADD");
@@ -698,7 +749,7 @@ void groupQueueOverflowIsScoped()
     expect(f.route->post(f.route->resource(), [entered, gate] { entered->set_value(); gate.wait(); }),
            "group actor blocker admitted");
     expect(entered->get_future().wait_for(2s) == std::future_status::ready, "group actor blocker started");
-    for (int id = 1000; id < 2000; ++id) f.member(id, "");
+    for (int id = 1000; id < 2000; ++id) f.member(id, "", true, true);
     expect(f.route->status().state == in::LocalState::Open && group->status().topology_dropped > 0,
            "untracked audio burst is bounded without ending the group");
     release->set_value();
@@ -726,7 +777,7 @@ void groupQueueOverflowIsScoped()
         if (!posted) std::this_thread::sleep_for(1ms);
     }
     expect(posted, "video burst barrier admitted");
-    expect(videos_future.wait_for(4s) == std::future_status::ready, "video burst processed");
+    if (videos_future.wait_for(4s) != std::future_status::ready) throw std::runtime_error("video burst processed: route=" + std::to_string(int(f.route->status().state)) + " group=" + std::to_string(int(group->status().phase)));
     expect(group->status().phase == Phase::Active, "video source saturation did not end group");
 
     // Keep an identity reserved across an ordered leave, rejoin and source
@@ -779,6 +830,7 @@ bool rtcControlledSmoke()
     privateIncoming();
     timedCreate();
     timedGroupPreparation();
+    pendingReservationDuringOpeningAndClose();
     groupRtc();
     groupPresentation();
     groupConference();

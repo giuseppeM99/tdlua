@@ -16,6 +16,15 @@ extern "C" void tdlua_native_test_inject(int client, int value, int terminal);
 
 #include "tdlua/binding/lua_binding.h"
 
+#ifdef TDLUA_MEDIA_ENABLED
+#ifdef TDLUA_TEST_BACKEND_JSON
+#include "../src/backend/json/rtc.h"
+#else
+#include <td/telegram/td_api.h>
+#include "../src/backend/native/rtc.h"
+#endif
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -491,6 +500,36 @@ static void projectedRtcUpdates()
 int main()
 {
     try {
+#ifdef TDLUA_MEDIA_ENABLED
+#ifdef TDLUA_TEST_BACKEND_JSON
+        nlohmann::json participant = {{"participant_id", {{"@type", "messageSenderUser"}, {"user_id", 42}}},
+            {"order", "1"}, {"audio_source_id", 123}, {"is_muted_for_all_users", true}};
+        auto projected = tdlua::media::json_rtc::participant(participant);
+        check(projected.present && projected.muted && projected.audio == 123 && projected.owner.id == 42,
+              "JSON projects muted listener with nonzero SSRC");
+        participant["is_muted_for_all_users"] = false;
+        participant["is_muted_for_current_user"] = true;
+        check(tdlua::media::json_rtc::participant(participant).muted, "JSON local mute projection");
+        participant["is_muted_for_current_user"] = false;
+        check(!tdlua::media::json_rtc::participant(participant).muted, "JSON unmute projection");
+#else
+        namespace api = td::td_api;
+        api::groupCallParticipant participant;
+        participant.participant_id_ = api::make_object<api::messageSenderUser>(42);
+        participant.order_ = "1";
+        participant.audio_source_id_ = 123;
+        participant.is_muted_for_all_users_ = true;
+        participant.is_muted_for_current_user_ = false;
+        auto projected = tdlua::media::native_rtc::participant(participant);
+        check(projected.present && projected.muted && projected.audio == 123 && projected.owner.id == 42,
+              "native projects muted listener with nonzero SSRC");
+        participant.is_muted_for_all_users_ = false;
+        participant.is_muted_for_current_user_ = true;
+        check(tdlua::media::native_rtc::participant(participant).muted, "native local mute projection");
+        participant.is_muted_for_current_user_ = false;
+        check(!tdlua::media::native_rtc::participant(participant).muted, "native unmute projection");
+#endif
+#endif
         publicHandlers();
 #ifndef TDLUA_I1_BASELINE
         integratedRoute();

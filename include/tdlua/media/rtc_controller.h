@@ -159,11 +159,14 @@ public:
                       std::optional<VideoSubscription::Quality> quality);
     bool startPresentation(const std::shared_ptr<Participation> &call, const std::shared_ptr<Presentation> &screen);
     bool stopPresentation(const std::shared_ptr<Participation> &call, const std::shared_ptr<Presentation> &screen);
-    bool acceptsUpdate(const internal::Update &update); // receiver-side prefilter
+    bool acceptsUpdate(internal::Update &update); // receiver-side prefilter
     bool rejectUpdate(const internal::Update &update); // contain queue overflow to one session
     void observe(const internal::Update &update); // I1 route executor
     void observeCrypto(const internal::Update &update); // receiver, never waits for the actor
     void shutdown(internal::LocalState reason = internal::LocalState::TransportTerminal); // route executor
+#ifdef TDLUA_TESTING
+    std::pair<std::size_t, std::size_t> testReservations(const std::shared_ptr<Participation> &call);
+#endif
 private:
     using Call = std::shared_ptr<Participation>;
     using Screen = std::shared_ptr<Presentation>;
