@@ -188,6 +188,9 @@ public:
         Observer observe;
         // Called before queue admission. A false result leaves public delivery untouched.
         std::function<bool(const Update &)> accepts_update;
+        // Optionally contain a rejected update to its resource. Returning
+        // true means that the failure has been scheduled for that resource.
+        std::function<bool(const Update &)> reject_update;
         // Receiver-side invalidation only. Runs outside the route lock.
         Observer invalidate_media;
         std::function<void(LocalState)> on_close;
@@ -431,6 +434,14 @@ public:
                     return;
                 } catch (...) {} // contained by the explicitly revoked route
             }
+            // Handle an individually recoverable resource outside the lock.
+        }
+        if (options_.reject_update) {
+            try { if (options_.reject_update(update)) return; }
+            catch (...) {} // fall through to route failure
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
             signal = closeLocked(LocalState::Overflow, false);
         }
         if (signal && ring_) ring_();

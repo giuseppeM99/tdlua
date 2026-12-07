@@ -134,6 +134,7 @@ struct Fixture {
         in::Route::Options options;
         if (signal_count > 1) options.update_capacity = 192;
         options.accepts_update = [owner = controller](const auto &update) { return owner->acceptsUpdate(update); };
+        options.reject_update = [owner = controller](const auto &update) { return owner->rejectUpdate(update); };
         options.invalidate_media = [owner = controller](const auto &update) { owner->observeCrypto(update); };
         options.lanes[static_cast<std::size_t>(in::Lane::Crypto)] = {12, 2 * 1024 * 1024};
         options.lanes[static_cast<std::size_t>(in::Lane::Broadcast)] = {3, 3 * (max_stream_part + 4096)};
@@ -152,7 +153,9 @@ struct Fixture {
         std::lock_guard lock(shared->mutex);
         auto result = std::move(shared->sent.front());
         shared->sent.pop_front();
-        expect(result.request.op == expected, "wrong TDLib operation or duplicate cleanup");
+        if (result.request.op != expected)
+            throw std::runtime_error("unexpected TDLib operation " + std::to_string(int(result.request.op)) +
+                                     ", expected " + std::to_string(int(expected)));
         return result;
     }
     bool empty()
@@ -651,6 +654,16 @@ void broadcastFailureDoesNotCloseOtherSession()
     f.reply(f.take(Op::GetGroup), {in::ReplyKind::Group, 0, {}, info});
     f.reply(f.take(Op::Join), {in::ReplyKind::Text, 0, "unified-answer"});
     eventually([&] { return viewer->status().transport == Connection::Connected; }, "viewer connected");
+    auto entered = std::make_shared<std::promise<void>>();
+    auto release = std::make_shared<std::promise<void>>();
+    auto gate = release->get_future().share();
+    expect(f.route->post(f.route->resource(), [entered, gate] { entered->set_value(); gate.wait(); }),
+           "unified actor blocker admitted");
+    expect(entered->get_future().wait_for(2s) == std::future_status::ready, "unified actor blocker started");
+    for (int id = 1000; id < 2000; ++id) f.member(id, "");
+    expect(f.route->status().state == in::LocalState::Open,
+           "irrelevant participant flood cannot close unified Broadcast route");
+    release->set_value();
     viewer->broadcast()->request(-1, [](auto) {});
     f.reply(f.take(Op::Leave), {in::ReplyKind::Ok});
     eventually([&] { return viewer->drained(); }, "failed viewer drained");
@@ -658,6 +671,37 @@ void broadcastFailureDoesNotCloseOtherSession()
     expect(f.route->status().state == in::LocalState::Open &&
            state.phase != Phase::Closed && state.phase != Phase::Failed,
            "local Broadcast failure preserves the other participation");
+    f.privateState(6, false, CallSnapshot::State::Terminal);
+    eventually([&] { return attached->drained(); }, "independent participation drains");
+}
+
+void groupQueueOverflowIsScoped()
+{
+    Fixture f;
+    f.privateState(6, false, CallSnapshot::State::Pending);
+    auto attached = f.open(Entry::Attach, 6);
+    eventually([&] { return attached->status().signaling_confirmed; }, "independent private attachment");
+    auto group = f.open(Entry::Join, 9);
+    auto info = std::make_shared<RtcUpdate>();
+    info->group = {9, true, true, false, false, false, false, {}};
+    f.reply(f.take(Op::GetGroup), {in::ReplyKind::Group, 0, {}, info});
+    f.reply(f.take(Op::Join), {in::ReplyKind::Text, 0, "remote-answer"});
+    f.reply(f.take(Op::LoadParticipants), {in::ReplyKind::Ok});
+    eventually([&] { return group->status().was_ready; }, "group connected");
+    auto entered = std::make_shared<std::promise<void>>();
+    auto release = std::make_shared<std::promise<void>>();
+    auto gate = release->get_future().share();
+    expect(f.route->post(f.route->resource(), [entered, gate] { entered->set_value(); gate.wait(); }),
+           "group actor blocker admitted");
+    expect(entered->get_future().wait_for(2s) == std::future_status::ready, "group actor blocker started");
+    for (int id = 1000; id < 2000; ++id) f.member(id, "");
+    expect(f.route->status().state == in::LocalState::Open, "group burst contained to participation");
+    release->set_value();
+    f.reply(f.take(Op::Leave), {in::ReplyKind::Ok});
+    eventually([&] { return group->drained(); }, "overflowing group drains");
+    expect(group->status().error == "group participant update queue saturated", "overflow cause is observable");
+    expect(f.route->status().state == in::LocalState::Open && attached->status().phase != Phase::Failed,
+           "overflow does not invalidate unrelated participation");
     f.privateState(6, false, CallSnapshot::State::Terminal);
     eventually([&] { return attached->drained(); }, "independent participation drains");
 }
@@ -676,6 +720,7 @@ bool rtcControlledSmoke()
     groupConference();
     broadcastSession();
     broadcastFailureDoesNotCloseOtherSession();
+    groupQueueOverflowIsScoped();
     return true;
 }
 } // namespace tdlua::media

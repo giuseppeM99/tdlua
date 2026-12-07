@@ -104,10 +104,42 @@ bool RtcController::acceptsUpdate(const in::Update &update)
         const auto call = entry.lock();
         if (!call) continue;
         const auto state = call->status();
-        if (state.kind == RtcKind::Private || state.phase == Phase::Closed || state.phase == Phase::Failed) continue;
+        if (state.kind == RtcKind::Private || state.phase == Phase::Closing ||
+            state.phase == Phase::Closed || state.phase == Phase::Failed) continue;
         // A conference can emit membership updates before its join result
         // assigns an id. Keep those observations until the id is known.
-        if (state.id == update.local_id || (state.kind == RtcKind::Conference && !state.id)) return true;
+        if (state.id == update.local_id) {
+            // Unified Broadcast exposes a composite track; its actor never
+            // consumes individual participant updates.
+            if (state.effective != GroupMode::Unified) return true;
+        } else if (state.kind == RtcKind::Conference && !state.id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool RtcController::rejectUpdate(const in::Update &update)
+{
+    if (update.kind != in::UpdateKind::GroupParticipant) return false;
+    auto route = route_.lock();
+    if (!route) return false;
+    std::lock_guard lock(filter_mutex_);
+    for (const auto &entry : filter_calls_) {
+        const auto call = entry.lock();
+        if (!call) continue;
+        const auto state = call->status();
+        if (state.id != update.local_id || state.kind == RtcKind::Private ||
+            state.phase == Phase::Closing || state.phase == Phase::Closed || state.phase == Phase::Failed)
+            continue;
+        // A missing participant edge is not silently discarded: fail just
+        // this participation and reconcile its leave on the control lane.
+        if (call->topology_failure_pending_.exchange(true)) return true;
+        const bool admitted = route->postAt(call->scope_, Clock::now(), [self = shared_from_this(), call] {
+            self->closeOnRoute(call, "group participant update queue saturated");
+        });
+        if (!admitted) call->topology_failure_pending_ = false;
+        return admitted;
     }
     return false;
 }

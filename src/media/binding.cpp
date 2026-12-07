@@ -1059,6 +1059,7 @@ internal::Route::Options rtcRouteOptions(const std::shared_ptr<LuaMedia> &contex
     options.lanes[static_cast<std::size_t>(internal::Lane::Crypto)] = {12, 2 * 1024 * 1024};
     options.lanes[static_cast<std::size_t>(internal::Lane::Broadcast)] = {3, 3 * (max_stream_part + 4096)};
     options.accepts_update = [controller](const auto &update) { return controller->acceptsUpdate(update); };
+    options.reject_update = [controller](const auto &update) { return controller->rejectUpdate(update); };
     options.invalidate_media = [controller](const auto &update) { controller->observeCrypto(update); };
     options.observe = [controller](const auto &update) { controller->observe(update); };
     options.on_close = [controller, stop](auto reason) { controller->shutdown(reason); stop(); };

@@ -69,11 +69,11 @@ session lifetime.
 
 | Resource | Current limit and behavior |
 | --- | --- |
-| Group media mappings | Up to 128 retained participant mappings. Additional observations do not close the call. A new video endpoint can replace an audio-only mapping. `session:state().topology_dropped` counts mapping admissions lost or evicted, and `topology_overflow` signals degradation. Existing video mappings stay retained. An application can continue to use raw TDLib participant APIs. |
+| Group media mappings | Up to 128 retained participant mappings. Reaching this mapping limit alone does not close the call. A new video endpoint can replace an audio-only mapping. `session:state().topology_dropped` counts mapping admissions lost or evicted, and `topology_overflow` signals degradation. Existing video mappings stay retained. An application can continue to use raw TDLib participant APIs. |
 | Conference membership | At most 256 crypto members. Excess membership invalidates the usable membership set and media crypto fails closed. |
 | E2E crypto | Up to 12 requests and 2 MiB in flight, with a 256 KiB frame limit and 12 ms waiter deadline. Timeout drops the frame. Transport credit remains charged until settlement. |
 | Broadcast | Up to three requests and about 3 MiB reserved, with a 1 MiB segment limit. A segment deadline is eight seconds. Repeated invalid results or deadline failure terminate the local Broadcast participation. |
-| Internal routing | Up to 192 queued updates and commands per media route, plus separate bounded completion and timed-work accounting. Critical queue overflow invalidates the route, which affects the client's media sessions. |
+| Internal routing | Up to 192 queued updates and commands per media route, plus separate bounded completion and timed-work accounting. A rejected participant update schedules an explicit failure and leave for the affected participation, if the timed-work lane has room. Otherwise critical queue overflow invalidates the route, affecting the client's media sessions. |
 | Client close | `client:close()` blocks the Lua owner while it attempts orderly media cleanup; that cleanup wait has a two-second deadline. Completion of local close and remote cleanup remain separately observable. |
 
 A Broadcast failure uses the bounded deadline queue if the ordinary work

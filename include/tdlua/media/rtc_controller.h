@@ -111,6 +111,7 @@ private:
     std::shared_ptr<RtcEngine> stopping_engine_;
     std::uint64_t subscription_revision_ = 0;
     std::atomic<bool> accepts_engine_events_{true};
+    std::atomic<bool> topology_failure_pending_{false};
     bool opening_ = false, closing_ = false, owns_remote_ = false, sent_close_ = false, settled_ = false;
     bool known_terminal_ = false, external_leaving_ = false, joined_seen_ = false;
     Clock::time_point first_connected_{};
@@ -152,6 +153,7 @@ public:
     bool startPresentation(const std::shared_ptr<Participation> &call, const std::shared_ptr<Presentation> &screen);
     bool stopPresentation(const std::shared_ptr<Participation> &call, const std::shared_ptr<Presentation> &screen);
     bool acceptsUpdate(const internal::Update &update); // receiver-side prefilter
+    bool rejectUpdate(const internal::Update &update); // contain queue overflow to one session
     void observe(const internal::Update &update); // I1 route executor
     void observeCrypto(const internal::Update &update); // receiver, never waits for the actor
     void shutdown(internal::LocalState reason = internal::LocalState::TransportTerminal); // route executor
