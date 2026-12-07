@@ -69,7 +69,7 @@ session lifetime.
 
 | Resource | Current limit and behavior |
 | --- | --- |
-| Group media mappings | Up to 128 retained participant mappings. Reaching this mapping limit alone does not close the call. A new video endpoint can replace a mapping with no active audio or video sources. `session:state().topology_dropped` counts mapping admissions lost or evicted, and `topology_overflow` signals degradation. Existing active mappings stay retained. An application can continue to use raw TDLib participant APIs. |
+| Group media mappings | Up to 128 retained participant mappings, with at most 320 active or pending identities while video updates are queued. Untracked audio-only observations beyond the admission budget are omitted from the native mapping and counted; public TDLib updates are still delivered. Reaching this mapping limit alone does not close the call. A new video endpoint can replace a mapping with no active audio or video sources. `session:state().topology_dropped` counts mapping admissions lost or evicted, and `topology_overflow` signals degradation. Existing active mappings stay retained. |
 | Conference membership | At most 256 crypto members. Excess membership invalidates the usable membership set and media crypto fails closed. |
 | E2E crypto | Up to 12 requests and 2 MiB in flight, with a 256 KiB frame limit and 12 ms waiter deadline. Timeout drops the frame. Transport credit remains charged until settlement. |
 | Broadcast | Up to three requests and about 3 MiB reserved, with a 1 MiB segment limit. A segment deadline is eight seconds. Repeated invalid results or deadline failure terminate the local Broadcast participation. |

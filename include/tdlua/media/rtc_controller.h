@@ -107,6 +107,13 @@ private:
     RtcStatus status_;
     std::vector<RtcRemoteTrack> remote_tracks_; // route mutates, owner snapshots
     std::map<ParticipantKey, Participant> participants_; // route only
+    struct ParticipantReservation {
+        std::size_t pending = 0;
+        bool active = false;
+    };
+    // Accessed only under RtcController::filter_mutex_. A reservation covers
+    // both active mappings and updates already admitted to the ordered route.
+    std::map<ParticipantKey, ParticipantReservation> reservations_;
     std::unique_ptr<RtcEngine> engine_;
     std::shared_ptr<RtcEngine> stopping_engine_;
     std::uint64_t subscription_revision_ = 0;

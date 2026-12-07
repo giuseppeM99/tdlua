@@ -213,6 +213,9 @@ static void integratedRoute()
     std::promise<void> released;
     auto unblock = released.get_future().share();
     auto entered = probe->blocked.get_future();
+    options.accepts_update = [](const in::Update &update) {
+        return update.kind != in::UpdateKind::Call || update.local_id != 88;
+    };
     options.observe = [probe, unblock](const in::Update &update) {
         if (update.kind == in::UpdateKind::Call) probe->call_a = int(update.local_id);
         if (update.name != "tdlua_probe") return;
@@ -283,6 +286,17 @@ static void integratedRoute()
         for i = 1, 10 do a:receive(0.05) end
         assert(received == 1)
     )");
+
+    vm.run("filtered_public=0; a:on('updateCall', function(u) if u.call.id==88 then filtered_public=filtered_public+1 end end)");
+    injectCall(a, 88);
+    vm.run(R"(
+        for i = 1, 20 do
+            a:receive(0.05)
+            if filtered_public == 1 then break end
+        end
+        assert(filtered_public == 1, 'internally filtered update must remain public')
+    )");
+    check(probe->call_a == 77, "filtered update must not enter the native observer");
 
     av.clearWake();
     const auto one = ra->subscribe(), two = ra->subscribe();

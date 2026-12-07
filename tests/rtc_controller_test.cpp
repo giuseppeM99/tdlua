@@ -681,7 +681,7 @@ void broadcastFailureDoesNotCloseOtherSession()
 
 void groupQueueOverflowIsScoped()
 {
-    Fixture f;
+    Fixture f(20s, true, 2); // Match the production route capacity of 192.
     f.privateState(6, false, CallSnapshot::State::Pending);
     auto attached = f.open(Entry::Attach, 6);
     eventually([&] { return attached->status().signaling_confirmed; }, "independent private attachment");
@@ -699,8 +699,68 @@ void groupQueueOverflowIsScoped()
            "group actor blocker admitted");
     expect(entered->get_future().wait_for(2s) == std::future_status::ready, "group actor blocker started");
     for (int id = 1000; id < 2000; ++id) f.member(id, "");
-    expect(f.route->status().state == in::LocalState::Open, "group burst contained to participation");
+    expect(f.route->status().state == in::LocalState::Open && group->status().topology_dropped > 0,
+           "untracked audio burst is bounded without ending the group");
     release->set_value();
+    auto barrier = std::make_shared<std::promise<void>>();
+    expect(f.route->post(f.route->resource(), [barrier] { barrier->set_value(); }), "burst barrier admitted");
+    expect(barrier->get_future().wait_for(4s) == std::future_status::ready, "burst processed");
+    expect(group->status().phase == Phase::Active, "participant count did not end group");
+
+    auto videos_entered = std::make_shared<std::promise<void>>();
+    auto videos_release = std::make_shared<std::promise<void>>();
+    auto videos_gate = videos_release->get_future().share();
+    expect(f.route->post(f.route->resource(), [videos_entered, videos_gate] {
+        videos_entered->set_value(); videos_gate.wait();
+    }), "video burst blocker admitted");
+    expect(videos_entered->get_future().wait_for(2s) == std::future_status::ready, "video burst blocker started");
+    for (int id = 2000; id < 3000; ++id) f.member(id, "bulk-camera");
+    expect(f.route->status().state == in::LocalState::Open, "untracked video burst remains bounded");
+    videos_release->set_value();
+    auto videos_done = std::make_shared<std::promise<void>>();
+    auto videos_future = videos_done->get_future();
+    bool posted = false;
+    const auto admission_deadline = Clock::now() + 2s;
+    while (!posted && Clock::now() < admission_deadline) {
+        posted = f.route->post(f.route->resource(), [videos_done] { videos_done->set_value(); });
+        if (!posted) std::this_thread::sleep_for(1ms);
+    }
+    expect(posted, "video burst barrier admitted");
+    expect(videos_future.wait_for(4s) == std::future_status::ready, "video burst processed");
+    expect(group->status().phase == Phase::Active, "video source saturation did not end group");
+
+    // Keep an identity reserved across an ordered leave, rejoin and source
+    // retirement, even while the mapping budget is already full.
+    auto blocked = std::make_shared<std::promise<void>>();
+    auto resume = std::make_shared<std::promise<void>>();
+    auto wait = resume->get_future().share();
+    expect(f.route->post(f.route->resource(), [blocked, wait] { blocked->set_value(); wait.wait(); }),
+           "churn blocker admitted");
+    if (blocked->get_future().wait_for(4s) != std::future_status::ready)
+        throw std::runtime_error("churn blocker did not start; route=" +
+                                 std::to_string(int(f.route->status().state)) +
+                                 " group=" + std::to_string(int(group->status().phase)));
+    f.member(1000, "", false);
+    f.member(1000, "camera-rejoin");
+    f.member(1000, "");
+    auto churn_done = std::make_shared<std::promise<void>>();
+    expect(f.route->post(f.route->resource(), [churn_done] { churn_done->set_value(); }), "churn barrier admitted");
+    resume->set_value();
+    expect(churn_done->get_future().wait_for(4s) == std::future_status::ready, "churn processed");
+    expect(group->remoteTracks().empty() && group->status().phase == Phase::Active,
+           "source retirement after rejoin is not lost");
+
+    auto full = std::make_shared<std::promise<void>>();
+    auto drain = std::make_shared<std::promise<void>>();
+    auto hold = drain->get_future().share();
+    expect(f.route->post(f.route->resource(), [full, hold] { full->set_value(); hold.wait(); }),
+           "queue blocker admitted");
+    expect(full->get_future().wait_for(2s) == std::future_status::ready, "queue blocker started");
+    for (int i = 0; i < 192; ++i)
+        expect(f.route->post(f.route->resource(), [] {}), "critical queue filled");
+    f.member(1000, ""); // Known identities remain critical under saturation.
+    expect(f.route->status().state == in::LocalState::Open, "critical overflow scoped to participation");
+    drain->set_value();
     f.reply(f.take(Op::Leave), {in::ReplyKind::Ok});
     eventually([&] { return group->drained(); }, "overflowing group drains");
     expect(group->status().error == "group participant update queue saturated", "overflow cause is observable");

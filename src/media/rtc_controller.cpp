@@ -99,24 +99,54 @@ bool RtcController::open(const Call &call)
 bool RtcController::acceptsUpdate(const in::Update &update)
 {
     if (update.kind != in::UpdateKind::GroupParticipant) return true;
-    std::lock_guard lock(filter_mutex_);
-    for (const auto &entry : filter_calls_) {
-        const auto call = entry.lock();
-        if (!call) continue;
-        const auto state = call->status();
-        if (state.kind == RtcKind::Private || state.phase == Phase::Closing ||
-            state.phase == Phase::Closed || state.phase == Phase::Failed) continue;
-        // A conference can emit membership updates before its join result
-        // assigns an id. Keep those observations until the id is known.
-        if (state.id == update.local_id) {
-            // Unified Broadcast exposes a composite track; its actor never
-            // consumes individual participant updates.
-            if (state.effective != GroupMode::Unified) return true;
-        } else if (state.kind == RtcKind::Conference && !state.id) {
-            return true;
+    Call dropped;
+    bool accept = false;
+    try {
+        std::lock_guard lock(filter_mutex_);
+        for (const auto &entry : filter_calls_) {
+            const auto call = entry.lock();
+            if (!call) continue;
+            const auto state = call->status();
+            if (state.kind == RtcKind::Private || state.phase == Phase::Closing ||
+                state.phase == Phase::Closed || state.phase == Phase::Failed) continue;
+            if (state.kind == RtcKind::Conference && (!state.id || state.id == update.local_id)) return true;
+            if (state.id != update.local_id || state.effective == GroupMode::Unified) continue;
+            accept = true;
+            if (!update.rtc) break;
+            const auto &participant = update.rtc->participant;
+            if (participant.self || !participant.owner.id) break;
+            const Participation::ParticipantKey key{participant.owner.kind, participant.owner.id};
+            auto reservation = call->reservations_.find(key);
+            if (reservation == call->reservations_.end()) {
+                // A departure for an identity with no active or pending
+                // mapping cannot retire a native resource.
+                if (!participant.present) { accept = false; break; }
+                const bool video = !participant.camera_endpoint.empty() || !participant.screen_endpoint.empty();
+                const auto limit = video ? 320u : 128u;
+                if (call->reservations_.size() >= limit) {
+                    std::lock_guard status_lock(call->mutex_);
+                    ++call->status_.topology_dropped;
+                    ++call->status_.serial;
+                    dropped = call;
+                    accept = false;
+                    break;
+                }
+                reservation = call->reservations_.emplace(key, Participation::ParticipantReservation{}).first;
+            }
+            ++reservation->second.pending;
+            break;
         }
+    } catch (...) {
+        // Without a reservation the ordered update cannot be accounted for
+        // safely; do not silently admit it as an untracked participant.
+        if (auto route = route_.lock()) route->close(in::LocalState::Failed);
+        return false;
     }
-    return false;
+    if (dropped) {
+        try { wake_(); }
+        catch (...) { if (auto route = route_.lock()) route->close(in::LocalState::Failed); }
+    }
+    return accept;
 }
 
 bool RtcController::rejectUpdate(const in::Update &update)
@@ -791,6 +821,8 @@ void RtcController::observe(const in::Update &update)
             change(call, [&](auto &s) { s.muted = participant.muted; });
         }
         const Participation::ParticipantKey key{participant.owner.kind, participant.owner.id};
+        std::optional<Participation::ParticipantKey> evicted;
+        bool saturated = false, rejected = false;
         if (!participant.present || participant.self) call->participants_.erase(key);
         else if (call->participants_.size() < 128 || call->participants_.contains(key))
             call->participants_[key] = participant;
@@ -803,11 +835,33 @@ void RtcController::observe(const in::Update &update)
                     return !entry.second.audio && !entry.second.screen_audio &&
                            entry.second.camera_endpoint.empty() && entry.second.screen_endpoint.empty();
                 }) : call->participants_.end();
-            change(call, [](auto &status) { ++status.topology_dropped; });
-            if (evict == call->participants_.end()) return;
-            call->participants_.erase(evict);
-            call->participants_.emplace(key, participant);
+            saturated = true;
+            if (evict == call->participants_.end()) rejected = true;
+            else {
+                evicted = evict->first;
+                call->participants_.erase(evict);
+                call->participants_.emplace(key, participant);
+            }
         }
+        if (call->status().kind == RtcKind::Group) {
+            std::lock_guard lock(filter_mutex_);
+            if (evicted) {
+                auto old = call->reservations_.find(*evicted);
+                if (old != call->reservations_.end()) {
+                    old->second.active = false;
+                    if (!old->second.pending) call->reservations_.erase(old);
+                }
+            }
+            auto reservation = call->reservations_.find(key);
+            if (reservation != call->reservations_.end()) {
+                if (!participant.self && reservation->second.pending) --reservation->second.pending;
+                reservation->second.active = call->participants_.contains(key);
+                if (!reservation->second.active && !reservation->second.pending)
+                    call->reservations_.erase(reservation);
+            }
+        }
+        if (saturated) change(call, [](auto &status) { ++status.topology_dropped; });
+        if (rejected) return;
         if (call->engine_ && call->owns_remote_) rebuildGroup(call);
     }
 }
