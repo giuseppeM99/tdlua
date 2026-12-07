@@ -235,6 +235,14 @@ void BroadcastSource::scheduleFailure(const std::shared_ptr<in::Route> &route)
                 if (auto source = weak.lock(); source && !source->stopped_) source->fail();
             })) return;
     } catch (...) {}
+    // A full ordinary queue must not turn a single Broadcast failure into
+    // a client-wide failure. The bounded timer queue can carry this terminal
+    // notification independently of ordinary update admission.
+    try {
+        if (route->postAt(scope_, Clock::now(), [weak = weak_from_this()] {
+                if (auto source = weak.lock(); source && !source->stopped_) source->fail();
+            })) return;
+    } catch (...) {}
     if (!stopped_) route->close(in::LocalState::Overflow);
 }
 

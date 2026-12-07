@@ -111,6 +111,31 @@ void cancellationAndBudget()
     require(f.source->stats().transport.late == 3 && f.td->not_ready == 1, "late reply crossed invalidation");
 }
 
+void saturatedQueueIsolatesBroadcastFailure()
+{
+    Fixture f;
+    auto entered = std::make_shared<std::promise<void>>();
+    auto release = std::make_shared<std::promise<void>>();
+    auto gate = release->get_future().share();
+    auto other = f.route->resource();
+    require(f.route->post(other, [entered, gate] { entered->set_value(); gate.wait(); }), "blocker admitted");
+    require(entered->get_future().wait_for(4s) == std::future_status::ready, "blocker started");
+    for (int i = 0; i < 32; ++i)
+        require(f.route->post(other, [] {}), "ordinary queue filled");
+    f.request(1730000000000LL);
+    require(f.route->status().state == in::LocalState::Open, "Broadcast fault closed unrelated scope");
+    auto control = f.route->admit(1000, other, in::Lane::Control, 32, 256, {});
+    auto crypto = f.route->admit(1001, other, in::Lane::Crypto, 64, 256, {});
+    require(control && crypto, "unrelated lanes remain available");
+    f.route->settle(1000, in::Outcome::Completed, {in::ReplyKind::Ok});
+    f.route->settle(1001, in::Outcome::Completed, {in::ReplyKind::Bytes, 0, "test"});
+    release->set_value();
+    await([&] { return f.td->fatal == 1; });
+    require(f.route->status().state == in::LocalState::Open, "session fault invalidated client route");
+    require(control->outcome() == in::Outcome::Completed && crypto->outcome() == in::Outcome::Completed,
+            "unrelated request completions lost");
+}
+
 void invalidAndFlood()
 {
     Fixture invalid;
@@ -138,6 +163,7 @@ int main()
 {
     try {
         cancellationAndBudget();
+        saturatedQueueIsolatesBroadcastFailure();
         invalidAndFlood();
         std::cout << "PASS Broadcast budget, cancellation, late completion, invalid wrapper and flood limit\n";
     } catch (const std::exception &error) {

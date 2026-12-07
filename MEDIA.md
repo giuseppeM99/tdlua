@@ -64,3 +64,34 @@ authenticated client, that client's local group call ID and audio/video
 callbacks. Continue to drive the existing scheduler while awaiting readiness
 and while callbacks run. The caller owns authentication, discovery and the
 session lifetime.
+
+## Operational limits and recovery
+
+| Resource | Current limit and behavior |
+| --- | --- |
+| Group media mappings | Up to 128 retained participant mappings. Additional observations do not close the call. A new video endpoint can replace an audio-only mapping. `session:state().topology_dropped` counts mapping admissions lost or evicted, and `topology_overflow` signals degradation. Existing video mappings stay retained. An application can continue to use raw TDLib participant APIs. |
+| Conference membership | At most 256 crypto members. Excess membership invalidates the usable membership set and media crypto fails closed. |
+| E2E crypto | Up to 12 requests and 2 MiB in flight, with a 256 KiB frame limit and 12 ms waiter deadline. Timeout drops the frame. Transport credit remains charged until settlement. |
+| Broadcast | Up to three requests and about 3 MiB reserved, with a 1 MiB segment limit. A segment deadline is eight seconds. Repeated invalid results or deadline failure terminate the local Broadcast participation. |
+| Internal routing | Up to 192 queued updates and commands per media route, plus separate bounded completion and timed-work accounting. Critical queue overflow invalidates the route, which affects the client's media sessions. |
+| Client close | `client:close()` can block the Lua owner for up to two seconds while it attempts orderly media cleanup. Completion of local close and remote cleanup remain separately observable. |
+
+A Broadcast failure uses the bounded deadline queue if the ordinary work
+queue is saturated. If neither queue can admit the failure notification, the
+client media route is invalidated. A transport-terminal route failure affects
+all sessions on that route. These cases are separate from an ordinary failure
+of one participant or sink. Consult the session state and error fields and
+perform reconciliation when remote cleanup is uncertain.
+
+`client:poll()` without a timeout waits for an update. `client:poll(timeout)`
+and `client:poll(callback, timeout)` accept a finite non-negative timeout in
+seconds. The behavior of an untimed poll matches the earlier core API.
+
+Use `track:info()` for track identity, role, direction and format. The existing
+`track:format()` name returns the same snapshot. `track:set_source()` and
+`track:set_sink()` are the canonical attachment setters. The `source()` and
+`sink()` forms provide the existing attachment access behavior. Use
+`object:on(event, callback)` and `object:off(event)` for event registration.
+The named event methods share the same slots. `tdlua.media.monotonic_us()`
+returns a local monotonic clock reading in microseconds for measuring elapsed
+time, and is not a transport or media timestamp.

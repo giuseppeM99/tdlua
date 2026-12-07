@@ -133,11 +133,12 @@ struct Fixture {
             }, [] {}, std::move(engines));
         in::Route::Options options;
         if (signal_count > 1) options.update_capacity = 192;
+        options.accepts_update = [owner = controller](const auto &update) { return owner->acceptsUpdate(update); };
         options.invalidate_media = [owner = controller](const auto &update) { owner->observeCrypto(update); };
         options.lanes[static_cast<std::size_t>(in::Lane::Crypto)] = {12, 2 * 1024 * 1024};
         options.lanes[static_cast<std::size_t>(in::Lane::Broadcast)] = {3, 3 * (max_stream_part + 4096)};
         options.observe = [owner = controller](const auto &update) { owner->observe(update); };
-        options.on_close = [owner = controller](auto) { owner->shutdown(); };
+        options.on_close = [owner = controller](auto reason) { owner->shutdown(reason); };
         route = std::make_shared<in::Route>(std::make_shared<in::Budget>(), std::move(options), [] {});
         controller->bind(route);
         route->start();
@@ -340,9 +341,44 @@ void groupRtc()
     f.reply(join, {in::ReplyKind::Text, 0, "remote-answer"});
     f.reply(f.take(Op::LoadParticipants), {in::ReplyKind::Ok});
     eventually([&] { return group->status().was_ready; }, "group RTC activation");
+    // Unrelated group updates cannot fill the client route while the actor is busy.
+    auto entered = std::make_shared<std::promise<void>>();
+    auto release = std::make_shared<std::promise<void>>();
+    auto gate = release->get_future().share();
+    auto other = f.route->resource();
+    expect(f.route->post(other, [entered, gate] { entered->set_value(); gate.wait(); }), "route blocker admitted");
+    expect(entered->get_future().wait_for(2s) == std::future_status::ready, "route blocker started");
+    for (int id = 1000; id < 2000; ++id) {
+        RtcUpdate update;
+        update.participant.owner.id = id;
+        update.participant.present = true;
+        f.update(in::UpdateKind::GroupParticipant, 999, std::move(update));
+    }
+    auto unrelated = f.route->admit(100000, other, in::Lane::Control, 32, 256, {});
+    expect(unrelated != nullptr && f.route->status().state == in::LocalState::Open,
+           "unrelated group updates preserve the client route and other scope");
+    f.route->settle(100000, in::Outcome::Completed, {in::ReplyKind::Ok});
+    expect(unrelated->outcome() == in::Outcome::Completed, "other scope completion delivered");
+    release->set_value();
     f.member(22, "camera");
     eventually([&] { return group->remoteTracks().size() == 1; }, "camera added while media worker active");
     auto original = group->remoteTracks().front().track;
+    // Thousands of observed audio-only participants must not terminate the
+    // session or invalidate a video track already in use.
+    for (int base = 1000; base < 2000; base += 10) {
+        for (int id = base; id < base + 10; ++id) f.member(id, "");
+        auto barrier = std::make_shared<std::promise<void>>();
+        expect(f.route->post(f.route->resource(), [barrier] { barrier->set_value(); }), "topology barrier admitted");
+        expect(barrier->get_future().wait_for(2s) == std::future_status::ready, "topology barrier completed");
+    }
+    expect(group->status().phase == Phase::Active && group->status().topology_dropped > 0,
+           "participant saturation is observable without ending the session");
+    expect(group->remoteTracks().size() == 1 && group->remoteTracks().front().track == original,
+           "existing video track survives participant saturation");
+    f.member(88, "priority-camera");
+    eventually([&] { return group->remoteTracks().size() == 2; }, "new camera evicts an audio-only mapping");
+    f.member(88, "priority-camera", false);
+    eventually([&] { return group->remoteTracks().size() == 1; }, "departed camera retires independently");
     expect(f.controller->subscription(group, original, VideoSubscription::Quality::Full), "ADD");
     eventually([&] { return group->remoteTracks().front().applied.has_value(); }, "ADD applied");
     const auto initial = group->remoteTracks().front().applied_revision;
@@ -603,6 +639,29 @@ void broadcastSession()
     expect(source->stats().segments == 0 && f.empty(), "no stale media and no administrative end");
 }
 
+void broadcastFailureDoesNotCloseOtherSession()
+{
+    Fixture f;
+    f.privateState(6, false, CallSnapshot::State::Pending);
+    auto attached = f.open(Entry::Attach, 6);
+    eventually([&] { return attached->status().signaling_confirmed; }, "independent private attachment");
+    auto viewer = f.open(Entry::Join, 9);
+    auto info = std::make_shared<RtcUpdate>();
+    info->group = {9, true, true, false, true, false, false, {}};
+    f.reply(f.take(Op::GetGroup), {in::ReplyKind::Group, 0, {}, info});
+    f.reply(f.take(Op::Join), {in::ReplyKind::Text, 0, "unified-answer"});
+    eventually([&] { return viewer->status().transport == Connection::Connected; }, "viewer connected");
+    viewer->broadcast()->request(-1, [](auto) {});
+    f.reply(f.take(Op::Leave), {in::ReplyKind::Ok});
+    eventually([&] { return viewer->drained(); }, "failed viewer drained");
+    const auto state = attached->status();
+    expect(f.route->status().state == in::LocalState::Open &&
+           state.phase != Phase::Closed && state.phase != Phase::Failed,
+           "local Broadcast failure preserves the other participation");
+    f.privateState(6, false, CallSnapshot::State::Terminal);
+    eventually([&] { return attached->drained(); }, "independent participation drains");
+}
+
 } // namespace
 
 bool rtcControlledSmoke()
@@ -616,6 +675,7 @@ bool rtcControlledSmoke()
     groupPresentation();
     groupConference();
     broadcastSession();
+    broadcastFailureDoesNotCloseOtherSession();
     return true;
 }
 } // namespace tdlua::media

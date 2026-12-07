@@ -75,10 +75,41 @@ bool RtcController::post(const Call &call, std::function<void()> run)
 
 bool RtcController::open(const Call &call)
 {
-    return post(call, [self = shared_from_this(), call] {
+    {
+        std::lock_guard lock(filter_mutex_);
+        std::erase_if(filter_calls_, [](const auto &entry) {
+            const auto existing = entry.lock();
+            if (!existing) return true;
+            const auto phase = existing->status().phase;
+            return phase == Phase::Closed || phase == Phase::Failed;
+        });
+        filter_calls_.push_back(call);
+    }
+    const bool admitted = post(call, [self = shared_from_this(), call] {
         try { self->begin(call); }
         catch (...) { self->closeOnRoute(call, "RTC startup failed"); }
     });
+    if (!admitted) {
+        std::lock_guard lock(filter_mutex_);
+        std::erase_if(filter_calls_, [&call](const auto &entry) { return entry.lock() == call; });
+    }
+    return admitted;
+}
+
+bool RtcController::acceptsUpdate(const in::Update &update)
+{
+    if (update.kind != in::UpdateKind::GroupParticipant) return true;
+    std::lock_guard lock(filter_mutex_);
+    for (const auto &entry : filter_calls_) {
+        const auto call = entry.lock();
+        if (!call) continue;
+        const auto state = call->status();
+        if (state.kind == RtcKind::Private || state.phase == Phase::Closed || state.phase == Phase::Failed) continue;
+        // A conference can emit membership updates before its join result
+        // assigns an id. Keep those observations until the id is known.
+        if (state.id == update.local_id || (state.kind == RtcKind::Conference && !state.id)) return true;
+    }
+    return false;
 }
 
 bool RtcController::close(const Call &call)
@@ -732,8 +763,17 @@ void RtcController::observe(const in::Update &update)
         else if (call->participants_.size() < 128 || call->participants_.contains(key))
             call->participants_[key] = participant;
         else {
-            closeOnRoute(call, "group participant capacity reached");
-            return;
+            // Preserve tracked video mappings and make room for a new video
+            // source by evicting an audio-only mapping when possible.
+            const bool has_video = !participant.camera_endpoint.empty() || !participant.screen_endpoint.empty();
+            auto evict = has_video ? std::find_if(call->participants_.begin(), call->participants_.end(),
+                [](const auto &entry) {
+                    return entry.second.camera_endpoint.empty() && entry.second.screen_endpoint.empty();
+                }) : call->participants_.end();
+            change(call, [](auto &status) { ++status.topology_dropped; });
+            if (evict == call->participants_.end()) return;
+            call->participants_.erase(evict);
+            call->participants_.emplace(key, participant);
         }
         if (call->engine_ && call->owns_remote_) rebuildGroup(call);
     }
@@ -1215,7 +1255,7 @@ void RtcController::sendClose(const Call &call)
     change(call, [](auto &s) { s.remote = RemoteEnd::Uncertain; s.close_reply = CloseReply::Unknown; });
 }
 
-void RtcController::shutdown()
+void RtcController::shutdown(in::LocalState reason)
 {
     for (auto &call : calls_) {
         if (call->settled_) continue;
@@ -1236,8 +1276,14 @@ void RtcController::shutdown()
         }
         if (!call->closing_) stopEngine(call);
         call->closing_ = call->settled_ = true;
-        change(call, [](auto &s) {
-            s.phase = Phase::Closed;
+        change(call, [reason](auto &s) {
+            if (reason == in::LocalState::Overflow || reason == in::LocalState::Failed) {
+                s.phase = Phase::Failed;
+                if (s.error.empty()) s.error = reason == in::LocalState::Overflow
+                    ? "native media route overflow" : "native media route failed";
+            } else {
+                s.phase = Phase::Closed;
+            }
             s.remote = RemoteEnd::Uncertain;
             if (s.close_reply == CloseReply::Pending) s.close_reply = CloseReply::Unknown;
         });

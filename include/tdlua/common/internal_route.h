@@ -186,6 +186,8 @@ public:
     struct Options {
         unsigned interests = 0;
         Observer observe;
+        // Called before queue admission. A false result leaves public delivery untouched.
+        std::function<bool(const Update &)> accepts_update;
         // Receiver-side invalidation only. Runs outside the route lock.
         Observer invalidate_media;
         std::function<void(LocalState)> on_close;
@@ -398,6 +400,10 @@ public:
     // same option can be replaced. Losing a critical edge revokes the route.
     void publish(Update update) noexcept
     {
+        if (options_.accepts_update) {
+            try { if (!options_.accepts_update(update)) return; }
+            catch (...) {} // Conservatively deliver if filtering cannot decide.
+        }
         if (options_.invalidate_media) {
             try { options_.invalidate_media(update); }
             catch (...) { close(LocalState::Failed); return; }

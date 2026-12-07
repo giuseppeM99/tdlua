@@ -40,6 +40,7 @@ struct RtcStatus {
     RemoteEnd remote = RemoteEnd::None;
     CloseReply close_reply = CloseReply::None;
     bool signaling_confirmed = false, was_ready = false, engine_stopped = true, muted = false;
+    std::uint64_t topology_dropped = 0;
     std::string error;
     GroupMode negotiated = GroupMode::Auto, effective = GroupMode::Auto;
     std::uint64_t serial = 0;
@@ -150,9 +151,10 @@ public:
                       std::optional<VideoSubscription::Quality> quality);
     bool startPresentation(const std::shared_ptr<Participation> &call, const std::shared_ptr<Presentation> &screen);
     bool stopPresentation(const std::shared_ptr<Participation> &call, const std::shared_ptr<Presentation> &screen);
+    bool acceptsUpdate(const internal::Update &update); // receiver-side prefilter
     void observe(const internal::Update &update); // I1 route executor
     void observeCrypto(const internal::Update &update); // receiver, never waits for the actor
-    void shutdown(); // I1 route executor, after transport invalidation
+    void shutdown(internal::LocalState reason = internal::LocalState::TransportTerminal); // route executor
 private:
     using Call = std::shared_ptr<Participation>;
     using Screen = std::shared_ptr<Presentation>;
@@ -205,6 +207,8 @@ private:
     const Engines engines_;
     std::weak_ptr<internal::Route> route_;
     std::vector<Call> calls_; // route executor only
+    std::mutex filter_mutex_;
+    std::vector<std::weak_ptr<Participation>> filter_calls_;
     std::map<int, KnownCall> known_;
     // Receiver-side snapshots also cover membership arriving before the join reply.
     std::mutex conference_mutex_;
