@@ -51,21 +51,18 @@ function(tdlua_add_tgcalls)
         "/platform/(android|darwin|uwp|fake)/|/v2_4_0_0/|/v2wasm/|/reference/")
     list(FILTER sources EXCLUDE REGEX
         "(Test|FakeVideoTrackSource|ThreadLocalObject|GroupInstanceReferenceImpl|InstanceV2CompatImpl|SignalingTranslator|DesktopInterface)[.]cpp$")
-    # FFmpeg may replace and free the custom AVIO buffer. The pinned source
-    # passes vector storage, so compile a local compatibility copy with the
-    # allocator and ownership required by avio_alloc_context.
+    # Apply the pinned FFmpeg AVIO ownership correction to a build-local copy.
     set(avio_source "${TDLUA_TGCALLS_SOURCE_DIR}/tgcalls/group/AVIOContextImpl.cpp")
-    file(READ "${avio_source}" avio_text)
-    set(old_allocation "    _buffer.resize(4 * 1024);\n    _context = avio_alloc_context(_buffer.data(), (int)_buffer.size(), 0, this, &AVIOContextImplRead, NULL, &AVIOContextImplSeek);")
-    set(new_allocation "    auto *buffer = static_cast<unsigned char *>(av_malloc(4 * 1024));\n    if (!buffer) throw std::bad_alloc();\n    _context = avio_alloc_context(buffer, 4 * 1024, 0, this, &AVIOContextImplRead, NULL, &AVIOContextImplSeek);\n    if (!_context) { av_free(buffer); throw std::bad_alloc(); }")
-    string(FIND "${avio_text}" "${old_allocation}" allocation_position)
-    if(allocation_position EQUAL -1)
-        message(FATAL_ERROR "Pinned AVIO source changed; review its buffer ownership")
-    endif()
-    string(REPLACE "${old_allocation}" "${new_allocation}" avio_text "${avio_text}")
-    string(REPLACE "    avio_context_free(&_context);" "    av_freep(&_context->buffer);\n    avio_context_free(&_context);" avio_text "${avio_text}")
+    set(avio_patch "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/patches/tgcalls-avio.patch")
     set(avio_copy "${CMAKE_CURRENT_BINARY_DIR}/AVIOContextImpl-compatible.cpp")
-    file(WRITE "${avio_copy}" "${avio_text}")
+    find_program(TDLUA_PATCH_EXECUTABLE patch REQUIRED)
+    execute_process(COMMAND "${TDLUA_PATCH_EXECUTABLE}" --batch --forward
+        -o "${avio_copy}" "${avio_source}" -i "${avio_patch}"
+        RESULT_VARIABLE avio_patch_result OUTPUT_VARIABLE avio_patch_output ERROR_VARIABLE avio_patch_error)
+    if(NOT avio_patch_result EQUAL 0)
+        message(FATAL_ERROR "Unable to apply AVIO compatibility patch: ${avio_patch_output}${avio_patch_error}")
+    endif()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${avio_source}" "${avio_patch}")
     list(REMOVE_ITEM sources "${avio_source}")
     list(APPEND sources "${avio_copy}")
     add_library(tdlua_tgcalls STATIC ${sources})
@@ -137,7 +134,7 @@ function(tdlua_add_media target)
     if(TDLUA_BUILD_TESTS)
         target_sources(${target} PRIVATE tests/rtc_controller_test.cpp)
     endif()
-    target_compile_features(${target} PRIVATE cxx_std_20)
+    target_compile_features(${target} PUBLIC cxx_std_20)
     target_compile_definitions(${target} PUBLIC TDLUA_MEDIA_ENABLED)
     target_link_libraries(${target} PRIVATE tdlua_tgcalls)
     # The pinned SDK advertises its full RTC/Broadcast dependency graph.

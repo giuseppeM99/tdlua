@@ -1,0 +1,13 @@
+FROM debian:12@sha256:1d04200c2ece1d4d75a2a6f8e11ebce7d86a2ae28b34bb2c9cbb3ee9f4953e75
+
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    build-essential cmake ninja-build git pkg-config curl ca-certificates gperf patch \
+    python3 nasm autoconf automake libtool xz-utils \
+    libssl-dev zlib1g-dev liblua5.2-dev liblua5.3-dev lua5.2 lua5.3 \
+    libopus-dev libvpx-dev libopenh264-dev libsrtp2-dev libjpeg-dev \
+    libglib2.0-dev libpipewire-0.3-dev libgbm-dev libdrm-dev libgl-dev libegl-dev \
+    libx11-dev libxcomposite-dev libxdamage-dev libxext-dev libxfixes-dev \
+    libxrandr-dev libxrender-dev libxtst-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /work

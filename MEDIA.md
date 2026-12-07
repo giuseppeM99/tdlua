@@ -74,7 +74,7 @@ session lifetime.
 | E2E crypto | Up to 12 requests and 2 MiB in flight, with a 256 KiB frame limit and 12 ms waiter deadline. Timeout drops the frame. Transport credit remains charged until settlement. |
 | Broadcast | Up to three requests and about 3 MiB reserved, with a 1 MiB segment limit. A segment deadline is eight seconds. Repeated invalid results or deadline failure terminate the local Broadcast participation. |
 | Internal routing | Up to 192 queued updates and commands per media route, plus separate bounded completion and timed-work accounting. Critical queue overflow invalidates the route, which affects the client's media sessions. |
-| Client close | `client:close()` can block the Lua owner for up to two seconds while it attempts orderly media cleanup. Completion of local close and remote cleanup remain separately observable. |
+| Client close | `client:close()` blocks the Lua owner while it attempts orderly media cleanup; that cleanup wait has a two-second deadline. Completion of local close and remote cleanup remain separately observable. |
 
 A Broadcast failure uses the bounded deadline queue if the ordinary work
 queue is saturated. If neither queue can admit the failure notification, the

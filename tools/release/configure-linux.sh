@@ -37,6 +37,6 @@ if [[ -n ${TDLUA_LUA_INCLUDE:-} ]]; then args+=("-DLUA_INCLUDE_DIR=$TDLUA_LUA_IN
 if [[ -n ${TDLUA_LUA_LIBRARY:-} ]]; then args+=("-DLUA_LIBRARY=$TDLUA_LUA_LIBRARY"); fi
 
 cmake -S "$src" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-    "-DCMAKE_CXX_FLAGS_RELEASE=${TDLUA_RELEASE_CXX_FLAGS:--O1 -DNDEBUG} -ffile-prefix-map=$src=tdlua" \
+    "-DCMAKE_CXX_FLAGS_RELEASE=${TDLUA_RELEASE_CXX_FLAGS:--O2 -DNDEBUG} -ffile-prefix-map=$src=tdlua" \
     -DTDLUA_LINUX_RELEASE=ON "-DTDLUA_BACKEND=$backend" "-DTDLUA_LUA_VERSION=$abi" \
     "-DTDLUA_BUILD_TESTS=${tests#TESTS_}" "${args[@]}"

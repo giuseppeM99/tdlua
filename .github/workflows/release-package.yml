@@ -322,7 +322,7 @@ jobs:
           root="tdlua-${release_tag}"
           mkdir -p "release/${root}"
           git archive HEAD | tar -x -C "release/${root}"
-          for module in td base64; do
+          for module in td; do
             mkdir -p "release/${root}/${module}"
             git -C "${module}" archive HEAD | tar -x -C "release/${root}/${module}"
           done
@@ -393,7 +393,6 @@ jobs:
           root="$src/tdlua-${release_tag}"
           test -f "$root/dist.info"
           test -f "$root/td/CMakeLists.txt"
-          test -f "$root/base64/LICENSE"
 
           export CMAKE_PREFIX_PATH="$RUNNER_TEMP/tdlib"
           cd "$root"
@@ -572,8 +571,7 @@ jobs:
             "tdlua-${release_tag}/third-party/Lua-5.5.txt" \
             "tdlua-${release_tag}/release-notes/${release_tag}.md" \
             "tdlua-${release_tag}/include/tdlua/host/readiness_c.h" \
-            "tdlua-${release_tag}/td/LICENSE_1_0.txt" \
-            "tdlua-${release_tag}/base64/LICENSE"; do
+            "tdlua-${release_tag}/td/LICENSE_1_0.txt"; do
             grep -qx "$required" "$RUNNER_TEMP/source-listing.txt"
           done
 

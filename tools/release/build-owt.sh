@@ -14,7 +14,7 @@ revision=$(git -C "$source_dir" rev-parse HEAD)
 [[ -z $(git -C "$source_dir" status --porcelain --untracked-files=no) ]]
 export PKG_CONFIG_PATH="$ffmpeg/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 cmake -S "$source_dir" -B "$build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DTG_OWT_BUILD_AUDIO_BACKENDS=OFF \
+    -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_DISABLE_FIND_PACKAGE_absl=ON -DTG_OWT_BUILD_AUDIO_BACKENDS=OFF \
     -DTG_OWT_DLOPEN_PIPEWIRE=ON "-DCMAKE_INSTALL_PREFIX=$install_dir"
 cmake --build "$build_dir" -j"${TDLUA_BUILD_JOBS:-2}"
 cmake --install "$build_dir"

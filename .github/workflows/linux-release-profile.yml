@@ -51,3 +51,26 @@ jobs:
         with:
           name: tdlua-${{ inputs.backend }}-${{ inputs.profile }}
           path: ${{ runner.temp }}/tdlua-*.tar.gz
+
+  media-boundary-sanitizers:
+    if: inputs.profile == 'media'
+    runs-on: [self-hosted, linux, x64, tdlua-sdk]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Test TDLua media boundaries with ASan and UBSan
+        shell: bash
+        env:
+          TDLUA_TD_CMAKE_DIR: /opt/tdlua-sdk/td/lib/cmake/Td
+          TDLUA_TG_OWT_CMAKE_DIR: /opt/tdlua-sdk/owt/lib/cmake/tg_owt
+          TDLUA_TGCALLS_SOURCE_DIR: /opt/tdlua-sdk/source/tgcalls
+          TDLUA_TG_OWT_SOURCE_DIR: /opt/tdlua-sdk/source/tg_owt
+          TDLUA_FFMPEG_ROOT: /opt/tdlua-sdk/ffmpeg-lgpl
+        run: |
+          set -euo pipefail
+          build="$RUNNER_TEMP/tdlua-media-sanitizers"
+          tools/release/configure-linux.sh . "$build" json 5.3 media TESTS_ON
+          cmake -S . -B "$build" -DTDLUA_ENABLE_SANITIZERS=ON
+          cmake --build "$build" --target tdlua_rtc_broadcast_test tdlua_rtc_controller_test
+          ctest --test-dir "$build" --output-on-failure -R '^tdlua_rtc_(broadcast|controller)$'

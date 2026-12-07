@@ -11,7 +11,7 @@
 --
 -- The release rockspec points at the published source tarball instead of the
 -- git repository: the tarball is the only artifact that carries the pinned
--- td and base64 submodules that a bundled TDLib build needs.
+-- td submodule that a bundled TDLib build needs.
 --
 -- The transformation is textual on purpose: rewriting the rockspec as a Lua
 -- table would drop comments and reorder fields. Only the version line and the
