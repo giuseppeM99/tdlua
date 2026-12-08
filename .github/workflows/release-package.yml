@@ -332,12 +332,21 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p release-meta
-          for package in tdlua tdlua-luajit; do
+          for package in tdlua tdlua-luajit tdlua_eventloop; do
             lua5.4 tools/release/generate-rockspec.lua \
               --rockspec "rockspecs/${package}-scm-1.rockspec" \
               --output-dir release-meta \
               --base-version "$base_version" \
               --tag "$release_tag"
+          done
+
+          # The release archive is rooted at tdlua-<tag>/, while LuaRocks
+          # derives the source directory from the archive name
+          # (tdlua-<tag>-source) and refuses to unpack. Every published
+          # rockspec therefore spells the directory out, so that
+          # `luarocks install <published rockspec>` works for users.
+          for rockspec in release-meta/*.rockspec; do
+            sed -i "s|^   url = \"\\(.*\\)\"$|   url = \"\\1\",\\n   dir = \"tdlua-${release_tag}\"|" "$rockspec"
           done
 
           for package in tdlua tdlua-luajit; do
@@ -346,6 +355,7 @@ jobs:
             grep -qx "package = \"${package}\"" "$rockspec"
             grep -qx "version = \"${base_version}-1\"" "$rockspec"
             grep -q "url = \"https://github.com/giuseppeM99/tdlua/releases/download/${release_tag}/tdlua-${release_tag}-source.tar.gz\"" "$rockspec"
+            grep -q "dir = \"tdlua-${release_tag}\"" "$rockspec"
             if grep -q 'branch = ' "$rockspec"; then
               echo "::error file=${rockspec}::release rockspec must not pin a branch"
               exit 1
@@ -356,22 +366,12 @@ jobs:
           # The optional event-loop package ships as its own rockspec asset, so
           # a user can install it without extracting the source archive. It
           # builds from the same source tarball; only the three Lua modules are
-          # installed and no adapter runtime is a hard dependency.
-          #
-          # The versioned rockspec is generated from the tracked SCM rockspec,
+          # installed and no adapter runtime is a hard dependency. The
+          # versioned rockspec is generated from the tracked SCM rockspec,
           # exactly like tdlua and tdlua-luajit above, so the asset is always
           # derived from the tagged sources instead of a hand-copied duplicate.
-          lua5.4 tools/release/generate-rockspec.lua \
-            --rockspec "rockspecs/tdlua_eventloop-scm-1.rockspec" \
-            --output-dir release-meta \
-            --base-version "$base_version" \
-            --tag "$release_tag"
           eventloop="tdlua_eventloop-${base_version}-1.rockspec"
           rockspec="release-meta/$eventloop"
-          # The archive is rooted at tdlua-<tag>/, not at the rock name, so the
-          # source directory is spelled out for `luarocks install` from the
-          # published rockspec.
-          sed -i "s|^   url = \"\\(.*\\)\"$|   url = \"\\1\",\\n   dir = \"tdlua-${release_tag}\"|" "$rockspec"
           test -f "$rockspec"
           grep -qx 'package = "tdlua_eventloop"' "$rockspec"
           grep -qx "version = \"${base_version}-1\"" "$rockspec"
